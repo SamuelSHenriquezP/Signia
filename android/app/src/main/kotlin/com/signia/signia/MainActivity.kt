@@ -3,12 +3,16 @@ package com.signia.signia
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Handler
+import android.os.Looper
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
     companion object {
@@ -19,6 +23,9 @@ class MainActivity : FlutterActivity() {
         private const val CHANNEL_TTS = "com.signia/tts"
         private const val VIEW_CAMERA_PREVIEW = "com.signia/camera_preview"
     }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mlExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
     private lateinit var ttsHandler: NativeTtsHandler
     private lateinit var tfliteInterpreter: SignTfliteInterpreter
@@ -104,16 +111,22 @@ class MainActivity : FlutterActivity() {
                 }
             }
 
+        // All TFLite loading & inference executes on mlExecutor (NEVER blocks UI main thread!)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL_TFLITE)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "loadModel" -> {
                         val assetPath = call.argument<String>("assetPath")
                             ?: "flutter_assets/assets/ml/model.tflite"
-                        try {
-                            result.success(tfliteInterpreter.loadModel(assetPath))
-                        } catch (e: Exception) {
-                            result.error("TFLITE_LOAD_ERROR", e.message, null)
+                        mlExecutor.execute {
+                            try {
+                                val res = tfliteInterpreter.loadModel(assetPath)
+                                mainHandler.post { result.success(res) }
+                            } catch (e: Throwable) {
+                                mainHandler.post {
+                                    result.error("TFLITE_LOAD_ERROR", e.message, null)
+                                }
+                            }
                         }
                     }
 
@@ -125,16 +138,23 @@ class MainActivity : FlutterActivity() {
                             result.error("INVALID_INPUT", "Missing FloatArray input", null)
                             return@setMethodCallHandler
                         }
-                        try {
-                            result.success(tfliteInterpreter.predict(input, seqLen, featDim))
-                        } catch (e: Exception) {
-                            result.error("TFLITE_INFER_ERROR", e.message, null)
+                        mlExecutor.execute {
+                            try {
+                                val res = tfliteInterpreter.predict(input, seqLen, featDim)
+                                mainHandler.post { result.success(res) }
+                            } catch (e: Throwable) {
+                                mainHandler.post {
+                                    result.error("TFLITE_INFER_ERROR", e.message, null)
+                                }
+                            }
                         }
                     }
 
                     "close" -> {
-                        tfliteInterpreter.close()
-                        result.success(true)
+                        mlExecutor.execute {
+                            tfliteInterpreter.close()
+                            mainHandler.post { result.success(true) }
+                        }
                     }
 
                     else -> result.notImplemented()
@@ -208,8 +228,9 @@ class MainActivity : FlutterActivity() {
             cameraController.release()
         }
         if (::tfliteInterpreter.isInitialized) {
-            tfliteInterpreter.close()
+            mlExecutor.execute { tfliteInterpreter.close() }
         }
+        mlExecutor.shutdown()
         if (::ttsHandler.isInitialized) {
             ttsHandler.shutdown()
         }

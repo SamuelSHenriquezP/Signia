@@ -35,11 +35,14 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * CameraX + MediaPipe HolisticLandmarker (LIVE_STREAM) controller.
+ * Stability-hardened CameraX + MediaPipe HolisticLandmarker (LIVE_STREAM) controller.
  *
- * Uses YUV_420_888 with STRATEGY_KEEP_ONLY_LATEST and deferred conversion only when the
- * landmarker is idle, rotating sensor frames to vertical portraitUp without horizontal mirroring
- * so anatomical left/right coordinates remain true for the ML pipeline.
+ * Key stability guarantees:
+ * - Initializes HolisticLandmarker strictly on a background thread (never blocks UI thread)
+ * - Uses stable CPU delegate (avoids native GPU SIGABRT crashes with Flutter Impeller/Skia)
+ * - Uses compact 240x320 analysis resolution + frame-rate throttling (~16 FPS) to prevent
+ *   thermal throttling, GC pauses, and Bitmap OOM crashes
+ * - Rebinds PreviewView automatically if PlatformView mounts after startCamera()
  */
 class CameraHolisticController(
     private val context: Context,
@@ -49,6 +52,7 @@ class CameraHolisticController(
     companion object {
         private const val TAG = "SigniaHolistic"
         private const val MODEL_ASSET = "holistic_landmarker.task"
+        private const val MIN_FRAME_INTERVAL_MS = 60L // ~16 FPS cap for thermal & memory stability
 
         // Exact 52-point semantic RNM Face Mesh subset (shared with Dart and Python).
         val FACE_SUBSET_INDICES = intArrayOf(
@@ -74,26 +78,30 @@ class CameraHolisticController(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val isProcessing = AtomicBoolean(false)
+    private val isInitializingLandmarker = AtomicBoolean(false)
+    private val isReleased = AtomicBoolean(false)
 
     private var previewView: PreviewView? = null
     private var cameraProvider: ProcessCameraProvider? = null
+    @Volatile
     private var holisticLandmarker: HolisticLandmarker? = null
+    @Volatile
     private var eventSink: EventChannel.EventSink? = null
 
     @Volatile
     private var isFrontCamera: Boolean = true
 
     @Volatile
+    private var isCameraStarted: Boolean = false
+
+    @Volatile
     private var captureFullFace: Boolean = false
 
     @Volatile
-    private var lastFrameWidth: Int = 480
-
-    @Volatile
-    private var lastFrameHeight: Int = 640
-
-    @Volatile
     private var lastTimestampMs: Long = 0L
+
+    @Volatile
+    private var lastSubmittedMs: Long = 0L
 
     fun createPreviewViewFactory(): PlatformViewFactory {
         return object : PlatformViewFactory(StandardMessageCodec.INSTANCE) {
@@ -103,6 +111,12 @@ class CameraHolisticController(
                     scaleType = PreviewView.ScaleType.FILL_CENTER
                 }
                 previewView = pv
+                // If startCamera() ran before the PlatformView finished mounting, bind now.
+                if (isCameraStarted && cameraProvider != null) {
+                    mainHandler.post {
+                        cameraProvider?.let { bindUseCases(it) }
+                    }
+                }
                 return object : PlatformView {
                     override fun getView(): View = pv
                     override fun dispose() {
@@ -128,11 +142,19 @@ class CameraHolisticController(
     }
 
     fun startCamera(front: Boolean = isFrontCamera, onStarted: ((Boolean, String?) -> Unit)? = null) {
+        if (isReleased.get()) {
+            onStarted?.invoke(false, "Controller released")
+            return
+        }
         isFrontCamera = front
-        ensureLandmarker()
+        isCameraStarted = true
+
+        // Initialize MediaPipe Holistic asynchronously on background thread (NEVER block UI thread!)
+        ensureLandmarkerAsync()
 
         val providerFuture = ProcessCameraProvider.getInstance(context)
         providerFuture.addListener({
+            if (isReleased.get()) return@addListener
             try {
                 val provider = providerFuture.get()
                 cameraProvider = provider
@@ -151,6 +173,7 @@ class CameraHolisticController(
     }
 
     fun stopCamera() {
+        isCameraStarted = false
         mainHandler.post {
             try {
                 cameraProvider?.unbindAll()
@@ -160,15 +183,21 @@ class CameraHolisticController(
         }
     }
 
-    private fun ensureLandmarker() {
-        if (holisticLandmarker != null) return
-        // Prefer GPU delegate for higher FPS, falling back seamlessly to CPU.
-        val delegates = listOf(Delegate.GPU, Delegate.CPU)
-        for (delegate in delegates) {
+    private fun ensureLandmarkerAsync() {
+        if (holisticLandmarker != null || !isInitializingLandmarker.compareAndSet(false, true)) {
+            return
+        }
+        analysisExecutor.execute {
+            if (isReleased.get()) {
+                isInitializingLandmarker.set(false)
+                return@execute
+            }
             try {
+                // CPU delegate is rock-solid across all Android devices and avoids native GPU crashes
+                // when coexisting with Flutter's Impeller/Skia rendering surface.
                 val baseOptions = BaseOptions.builder()
                     .setModelAssetPath(MODEL_ASSET)
-                    .setDelegate(delegate)
+                    .setDelegate(Delegate.CPU)
                     .build()
 
                 val options = HolisticLandmarker.HolisticLandmarkerOptions.builder()
@@ -189,10 +218,11 @@ class CameraHolisticController(
                     .build()
 
                 holisticLandmarker = HolisticLandmarker.createFromOptions(context, options)
-                Log.i(TAG, "HolisticLandmarker initialized in LIVE_STREAM mode (delegate=$delegate)")
-                return
-            } catch (e: Exception) {
-                Log.w(TAG, "HolisticLandmarker init failed on $delegate: ${e.message}")
+                Log.i(TAG, "HolisticLandmarker initialized cleanly on background thread (CPU)")
+            } catch (e: Throwable) {
+                Log.e(TAG, "Could not initialize HolisticLandmarker: ${e.message}", e)
+            } finally {
+                isInitializingLandmarker.set(false)
             }
         }
     }
@@ -214,8 +244,9 @@ class CameraHolisticController(
             preview.setSurfaceProvider(pv.surfaceProvider)
         }
 
+        // Compact 240x320 analysis resolution reduces YUV->Bitmap memory by 4x and boosts stability
         val analysis = ImageAnalysis.Builder()
-            .setTargetResolution(Size(480, 640))
+            .setTargetResolution(Size(240, 320))
             .setTargetRotation(Surface.ROTATION_0)
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
@@ -234,30 +265,31 @@ class CameraHolisticController(
 
     private fun analyzeFrame(imageProxy: ImageProxy) {
         val landmarker = holisticLandmarker
-        if (landmarker == null || !isProcessing.compareAndSet(false, true)) {
+        val nowMs = SystemClock.uptimeMillis()
+        if (isReleased.get() ||
+            landmarker == null ||
+            (nowMs - lastSubmittedMs) < MIN_FRAME_INTERVAL_MS ||
+            !isProcessing.compareAndSet(false, true)
+        ) {
             imageProxy.close()
             return
         }
 
         try {
+            lastSubmittedMs = nowMs
             val rotationDegrees = imageProxy.imageInfo.rotationDegrees
-            // Deferred YUV_420_888 -> Bitmap conversion only for the processed frame.
             val rawBitmap = imageProxy.toBitmap()
             val uprightBitmap = rotateBitmapToPortrait(rawBitmap, rotationDegrees)
             if (uprightBitmap !== rawBitmap) {
                 rawBitmap.recycle()
             }
 
-            lastFrameWidth = uprightBitmap.width
-            lastFrameHeight = uprightBitmap.height
-
-            val nowMs = SystemClock.uptimeMillis()
             val tsMs = if (nowMs <= lastTimestampMs) lastTimestampMs + 1 else nowMs
             lastTimestampMs = tsMs
 
             val mpImage = BitmapImageBuilder(uprightBitmap).build()
             landmarker.detectAsync(mpImage, tsMs)
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             isProcessing.set(false)
             Log.w(TAG, "Frame analysis skipped: ${e.message}")
         } finally {
@@ -270,33 +302,40 @@ class CameraHolisticController(
         val matrix = Matrix().apply {
             postRotate(rotationDegrees.toFloat())
         }
-        return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
+        return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, false)
     }
 
     private fun handleHolisticResult(result: HolisticLandmarkerResult, inputImage: MPImage) {
         isProcessing.set(false)
+        if (isReleased.get()) return
         val sink = eventSink ?: return
 
-        val poseList = result.poseLandmarks()
-        val faceList = result.faceLandmarks()
-        val leftHandList = result.leftHandLandmarks()
-        val rightHandList = result.rightHandLandmarks()
+        try {
+            val poseList = result.poseLandmarks()
+            val faceList = result.faceLandmarks()
+            val leftHandList = result.leftHandLandmarks()
+            val rightHandList = result.rightHandLandmarks()
 
-        val payload = HashMap<String, Any>(10)
-        payload["timestampMs"] = result.timestampMs()
-        payload["frameWidth"] = inputImage.width
-        payload["frameHeight"] = inputImage.height
-        payload["isFrontCamera"] = isFrontCamera
-        payload["pose"] = packPose(poseList)
-        payload["face"] = packFaceSubset(faceList)
-        payload["leftHand"] = packXYZ(leftHandList)
-        payload["rightHand"] = packXYZ(rightHandList)
-        if (captureFullFace && faceList.isNotEmpty()) {
-            payload["faceFull"] = packXYZ(faceList.take(468))
-        }
+            val payload = HashMap<String, Any>(10)
+            payload["timestampMs"] = result.timestampMs()
+            payload["frameWidth"] = inputImage.width
+            payload["frameHeight"] = inputImage.height
+            payload["isFrontCamera"] = isFrontCamera
+            payload["pose"] = packPose(poseList)
+            payload["face"] = packFaceSubset(faceList)
+            payload["leftHand"] = packXYZ(leftHandList)
+            payload["rightHand"] = packXYZ(rightHandList)
+            if (captureFullFace && faceList.isNotEmpty()) {
+                payload["faceFull"] = packXYZ(faceList.take(468))
+            }
 
-        mainHandler.post {
-            eventSink?.success(payload)
+            mainHandler.post {
+                if (!isReleased.get()) {
+                    sink.success(payload)
+                }
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "Error packing holistic result: ${e.message}")
         }
     }
 
@@ -342,14 +381,17 @@ class CameraHolisticController(
     }
 
     fun release() {
+        isReleased.set(true)
         stopCamera()
-        try {
-            holisticLandmarker?.close()
-        } catch (e: Exception) {
-            Log.w(TAG, "Error closing HolisticLandmarker: ${e.message}")
-        } finally {
-            holisticLandmarker = null
+        analysisExecutor.execute {
+            try {
+                holisticLandmarker?.close()
+            } catch (e: Exception) {
+                Log.w(TAG, "Error closing HolisticLandmarker: ${e.message}")
+            } finally {
+                holisticLandmarker = null
+            }
         }
-        analysisExecutor.shutdownNow()
+        analysisExecutor.shutdown()
     }
 }

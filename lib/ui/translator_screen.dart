@@ -58,6 +58,7 @@ class _TranslatorScreenState extends State<TranslatorScreen>
   bool _modelReady = false;
   bool _naturalSpanishMode = true;
   bool _ttsWarningVisible = false;
+  bool _frameInFlight = false;
   String? _statusError;
 
   String _lastRecognizedWord = '';
@@ -148,31 +149,38 @@ class _TranslatorScreenState extends State<TranslatorScreen>
 
   Future<void> _onHolisticFrame(HolisticFrame frame) async {
     final rec = _recognizer;
-    if (rec == null) return;
-    final snap = await rec.processFrame(frame);
-    if (!mounted) return;
+    if (rec == null || _frameInFlight) return;
+    _frameInFlight = true;
+    try {
+      final snap = await rec.processFrame(frame);
+      if (!mounted) return;
 
-    final emitted = snap.newlyRecognizedSign;
-    if (emitted != null && emitted.isNotEmpty) {
-      _onSignRecognized(emitted);
+      final emitted = snap.newlyRecognizedSign;
+      if (emitted != null && emitted.isNotEmpty) {
+        _onSignRecognized(emitted);
+      }
+
+      setState(() {
+        _latestFrame = frame;
+        _snapshot = snap;
+        if (frame.hasLeftHand) {
+          _leftWristTrail.add(frame.leftHand[0]);
+          if (_leftWristTrail.length > 16) _leftWristTrail.removeAt(0);
+        } else {
+          _leftWristTrail.clear();
+        }
+        if (frame.hasRightHand) {
+          _rightWristTrail.add(frame.rightHand[0]);
+          if (_rightWristTrail.length > 16) _rightWristTrail.removeAt(0);
+        } else {
+          _rightWristTrail.clear();
+        }
+      });
+    } catch (_) {
+      // Never crash the UI loop on a transient frame error.
+    } finally {
+      _frameInFlight = false;
     }
-
-    setState(() {
-      _latestFrame = frame;
-      _snapshot = snap;
-      if (frame.hasLeftHand) {
-        _leftWristTrail.add(frame.leftHand[0]);
-        if (_leftWristTrail.length > 16) _leftWristTrail.removeAt(0);
-      } else {
-        _leftWristTrail.clear();
-      }
-      if (frame.hasRightHand) {
-        _rightWristTrail.add(frame.rightHand[0]);
-        if (_rightWristTrail.length > 16) _rightWristTrail.removeAt(0);
-      } else {
-        _rightWristTrail.clear();
-      }
-    });
   }
 
   void _onSignRecognized(String word) {
