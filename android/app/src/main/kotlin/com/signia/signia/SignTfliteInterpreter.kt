@@ -1,0 +1,94 @@
+package com.signia.signia
+
+import android.content.Context
+import android.os.SystemClock
+import android.util.Log
+import org.tensorflow.lite.Interpreter
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.MappedByteBuffer
+import java.nio.channels.FileChannel
+
+/**
+ * Native TFLite / LiteRT interpreter accelerated with XNNPACK on CPU.
+ */
+class SignTfliteInterpreter(private val context: Context) {
+    companion object {
+        private const val TAG = "SigniaTflite"
+    }
+
+    private var interpreter: Interpreter? = null
+    private var numClasses: Int = 0
+    private var inputSeqLen: Int = 48
+    private var inputFeatDim: Int = 509
+
+    fun loadModel(flutterAssetKey: String): Map<String, Any> {
+        close()
+        val mappedModel = loadMappedAsset(flutterAssetKey)
+        val options = Interpreter.Options().apply {
+            setNumThreads(4)
+            setUseXNNPACK(true)
+        }
+        val interp = Interpreter(mappedModel, options)
+        val inShape = interp.getInputTensor(0).shape()
+        val outShape = interp.getOutputTensor(0).shape()
+
+        if (inShape.size >= 3) {
+            inputSeqLen = inShape[1]
+            inputFeatDim = inShape[2]
+        }
+        numClasses = if (outShape.isNotEmpty()) outShape.last() else 0
+        interpreter = interp
+
+        Log.i(TAG, "Loaded $flutterAssetKey input=${inShape.contentToString()} output=${outShape.contentToString()}")
+        return mapOf(
+            "loaded" to true,
+            "seqLen" to inputSeqLen,
+            "featureDim" to inputFeatDim,
+            "numClasses" to numClasses
+        )
+    }
+
+    fun predict(flatInput: FloatArray, seqLen: Int, featDim: Int): Map<String, Any> {
+        val interp = interpreter ?: throw IllegalStateException("TFLite model not loaded")
+        val expectedSize = seqLen * featDim
+        require(flatInput.size == expectedSize) {
+            "Expected $expectedSize floats ($seqLen x $featDim), got ${flatInput.size}"
+        }
+
+        val inputBuffer = ByteBuffer.allocateDirect(expectedSize * 4).order(ByteOrder.nativeOrder())
+        inputBuffer.asFloatBuffer().put(flatInput)
+        inputBuffer.rewind()
+
+        val output = Array(1) { FloatArray(numClasses) }
+
+        val t0 = SystemClock.elapsedRealtimeNanos()
+        interp.run(inputBuffer, output)
+        val latencyMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0
+
+        val probs = output[0].map { it.toDouble() }
+        return mapOf(
+            "probabilities" to probs,
+            "latencyMs" to latencyMs
+        )
+    }
+
+    private fun loadMappedAsset(assetPath: String): MappedByteBuffer {
+        val afd = context.assets.openFd(assetPath)
+        FileInputStream(afd.fileDescriptor).use { inputStream ->
+            val channel = inputStream.channel
+            return channel.map(FileChannel.MapMode.READ_ONLY, afd.startOffset, afd.declaredLength)
+        }
+    }
+
+    fun close() {
+        try {
+            interpreter?.close()
+        } catch (e: Exception) {
+            Log.w(TAG, "Error closing TFLite interpreter: ${e.message}")
+        } finally {
+            interpreter = null
+        }
+    }
+}

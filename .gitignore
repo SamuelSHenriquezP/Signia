@@ -1,0 +1,64 @@
+# ==============================================================================
+# Signia LSC — .gitignore (Flutter + Android + Python ML)
+# ==============================================================================
+
+# --- Flutter / Dart ---
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+.pub/
+build/
+coverage/
+*.log
+*.iml
+*.ipr
+*.iws
+.idea/
+.vscode/
+
+# --- Android / Gradle ---
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
+android/captures/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# --- Signing Secrets (NEVER commit private release keystores) ---
+*.jks
+*.keystore
+key.properties
+google-services.json
+
+# --- Python / Training Environment & Downloaded Datasets ---
+# (Reproducible anytime with training/download_lsc50.py & training/download_lsc5.py)
+training/.venv/
+training/venv/
+training/data/
+training/__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# --- OS / Temp ---
+.DS_Store
+Thumbs.db
+desktop.ini
+*.tmp
+*.bak
+*.swp
+
+# --- Explicitly kept offline ML assets (< 15 MB each) ---
+!assets/ml/model.tflite
+!assets/ml/labels.json
+!assets/icon/signia_icon.png
+!android/app/src/main/assets/holistic_landmarker.task
+!training/reports/evaluation_report.json
