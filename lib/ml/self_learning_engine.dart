@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:path_provider/path_provider.dart';
 
 import 'avatar_pose_3d.dart';
+import 'lsc_reference_clips_store.dart';
 import 'prototype_store.dart';
 import 'sign_vocabulary.dart';
 
@@ -129,9 +130,11 @@ class SelfLearningEngine {
   int get pendingCount => _pendingQueue.length;
 
   /// Returns all available 3D Avatar reference clips for [label]:
-  /// standard procedural LSC reference + all user-confirmed real 3D variants.
+  /// authentic real Colombian human LSC reference (when available, falling back
+  /// to procedural) + all user-confirmed real 3D variants.
   List<AvatarClip3D> referenceClipsFor(String label) {
-    final base = AvatarClip3D.proceduralForSign(label);
+    final base = LscReferenceClipsStore.clipFor(label) ??
+        AvatarClip3D.proceduralForSign(label);
     final key = _normKey(label);
     final personal = _referenceClips[key] ?? const <AvatarClip3D>[];
     return [base, ...personal];

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 
 import '../camera/camera_service.dart';
 import '../learning/learning_progress_store.dart';
+import '../ml/lsc_reference_clips_store.dart';
 import '../ml/prototype_store.dart';
 import '../ml/self_learning_engine.dart';
 import '../ml/sign_vocabulary.dart';
@@ -92,6 +93,7 @@ class _SigniaShellState extends State<SigniaShell> with WidgetsBindingObserver {
       _statusError = 'Modelo offline pendiente: $e';
     }
 
+    await LscReferenceClipsStore.loadFromAssets();
     await _prototypeStore.loadFromDisk();
     await _selfLearningEngine.loadFromDisk();
     await _progressStore.loadFromDisk();

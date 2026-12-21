@@ -23,7 +23,7 @@ android {
     }
 
     androidResources {
-        noCompress += listOf("tflite", "task")
+        noCompress += listOf("tflite", "task", "glb")
     }
 
     packaging {

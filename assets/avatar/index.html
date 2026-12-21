@@ -1,0 +1,1187 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Signia 3D Humanoid Avatar</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    #canvas-host {
+      width: 100%;
+      height: 100%;
+      position: relative;
+      background: radial-gradient(circle at 50% 36%, rgba(0, 109, 119, 0.14), rgba(241, 245, 249, 0.98) 74%);
+    }
+    body.dark #canvas-host {
+      background: radial-gradient(circle at 50% 36%, rgba(45, 212, 191, 0.16), rgba(15, 23, 42, 0.98) 76%);
+    }
+    #loading {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px;
+      font-weight: 600;
+      color: #475569;
+      pointer-events: none;
+      transition: opacity 0.25s ease;
+    }
+    body.dark #loading {
+      color: #cbd5e1;
+    }
+    #loading.hidden {
+      opacity: 0;
+    }
+  </style>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "./three.module.min.js",
+      "three/addons/": "./addons/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="canvas-host">
+    <div id="loading">Cargando humanoide 3D...</div>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { GLTFLoader } from './addons/loaders/GLTFLoader.js';
+
+    const host = document.getElementById('canvas-host');
+    const loadingEl = document.getElementById('loading');
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(host.clientWidth || 320, host.clientHeight || 240);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.06;
+    host.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+
+    const camera = new THREE.PerspectiveCamera(
+      31,
+      (host.clientWidth || 320) / Math.max(1, host.clientHeight || 240),
+      0.1,
+      25.0
+    );
+
+    const fullBodyCenter = new THREE.Vector3(0, 0.88, 0);
+    const upperBodyCenter = new THREE.Vector3(0, 1.38, 0);
+    const targetCenter = upperBodyCenter.clone();
+    let camYaw = 0.0;
+    let camPitch = 0.04;
+    let targetYaw = 0.0;
+    let targetPitch = 0.04;
+    let camRadius = 1.48;
+    let targetRadius = 1.48;
+    let framingMode = 'upper';
+
+    function updateCamera() {
+      camYaw += (targetYaw - camYaw) * 0.16;
+      camPitch += (targetPitch - camPitch) * 0.16;
+      camRadius += (targetRadius - camRadius) * 0.14;
+      const tZoom = Math.max(0, Math.min(1, (camRadius - 1.50) / (3.25 - 1.50)));
+      targetCenter.lerpVectors(upperBodyCenter, fullBodyCenter, tZoom);
+      const x = camRadius * Math.sin(camYaw) * Math.cos(camPitch);
+      const y = targetCenter.y + camRadius * Math.sin(camPitch);
+      const z = camRadius * Math.cos(camYaw) * Math.cos(camPitch);
+      camera.position.set(x, y, z);
+      camera.lookAt(targetCenter);
+    }
+    updateCamera();
+
+    // Soft 3-point studio lighting + grounded studio floor shadow
+    scene.add(new THREE.HemisphereLight(0xfffaf5, 0x94a3b8, 1.32));
+    const keyLight = new THREE.DirectionalLight(0xfff7ed, 1.62);
+    keyLight.position.set(1.6, 2.8, 2.6);
+    scene.add(keyLight);
+    const fillLight = new THREE.DirectionalLight(0xe0f2fe, 0.78);
+    fillLight.position.set(-1.9, 1.6, 1.8);
+    scene.add(fillLight);
+    const rimLight = new THREE.DirectionalLight(0xbae6fd, 0.65);
+    rimLight.position.set(0.0, 2.2, -2.2);
+    scene.add(rimLight);
+
+    // Subtle grounded studio floor with soft radial contact shadow under shoes
+    function createGroundShadowMesh() {
+      const c = document.createElement('canvas');
+      c.width = 256;
+      c.height = 256;
+      const ctx = c.getContext('2d');
+      const g = ctx.createRadialGradient(128, 128, 8, 128, 128, 122);
+      g.addColorStop(0.0, 'rgba(15, 23, 42, 0.36)');
+      g.addColorStop(0.38, 'rgba(15, 23, 42, 0.18)');
+      g.addColorStop(0.72, 'rgba(15, 23, 42, 0.05)');
+      g.addColorStop(1.0, 'rgba(15, 23, 42, 0.0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, 256, 256);
+      const tex = new THREE.CanvasTexture(c);
+      const mat = new THREE.MeshBasicMaterial({
+        map: tex,
+        transparent: true,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(new THREE.PlaneGeometry(1.15, 1.15), mat);
+      mesh.rotation.x = -Math.PI / 2;
+      mesh.position.set(0, 0.002, 0.02);
+      return mesh;
+    }
+    const groundShadow = createGroundShadowMesh();
+    scene.add(groundShadow);
+
+    // Subtle studio stage ring so the standing humanoid feels physically grounded
+    const stageRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.46, 0.485, 64),
+      new THREE.MeshBasicMaterial({
+        color: 0x0d9488,
+        transparent: true,
+        opacity: 0.16,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      })
+    );
+    stageRing.rotation.x = -Math.PI / 2;
+    stageRing.position.set(0, 0.001, 0.0);
+    scene.add(stageRing);
+
+    // Touch / drag 360° orbit + wheel / pinch zoom inside WebView
+    let dragging = false;
+    let lastX = 0;
+    let lastY = 0;
+    const activePointers = new Map();
+    let lastPinchDist = 0;
+    renderer.domElement.addEventListener('pointerdown', (e) => {
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (activePointers.size === 1) {
+        dragging = true;
+        lastX = e.clientX;
+        lastY = e.clientY;
+      } else if (activePointers.size === 2) {
+        dragging = false;
+        const pts = Array.from(activePointers.values());
+        lastPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      }
+    });
+    window.addEventListener('pointermove', (e) => {
+      if (activePointers.has(e.pointerId)) {
+        activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      }
+      if (activePointers.size === 2) {
+        const pts = Array.from(activePointers.values());
+        const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+        if (lastPinchDist > 0) {
+          targetRadius = Math.max(1.42, Math.min(3.65, targetRadius - (dist - lastPinchDist) * 0.008));
+        }
+        lastPinchDist = dist;
+        return;
+      }
+      if (!dragging) return;
+      const dx = e.clientX - lastX;
+      const dy = e.clientY - lastY;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      targetYaw = Math.max(-Math.PI * 0.75, Math.min(Math.PI * 0.75, targetYaw - dx * 0.012));
+      targetPitch = Math.max(-0.36, Math.min(0.42, targetPitch + dy * 0.008));
+    });
+    const endPointer = (e) => {
+      activePointers.delete(e.pointerId);
+      if (activePointers.size < 2) lastPinchDist = 0;
+      if (activePointers.size === 0) dragging = false;
+    };
+    window.addEventListener('pointerup', endPointer);
+    window.addEventListener('pointercancel', endPointer);
+    renderer.domElement.addEventListener('wheel', (e) => {
+      targetRadius = Math.max(1.42, Math.min(3.65, targetRadius + e.deltaY * 0.002));
+    }, { passive: true });
+
+    function onResize() {
+      const w = host.clientWidth || window.innerWidth || 320;
+      const h = host.clientHeight || window.innerHeight || 240;
+      camera.aspect = w / Math.max(1, h);
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+    }
+    window.addEventListener('resize', onResize);
+
+    // Rig calibration & rest-pose caches
+    let avatarRoot = null;
+    const bones = {};
+    const restQuat = {};
+    const restWorldQuat = {};
+    const restDirWorld = {};
+    const restHandBasis = {}; // THREE.Matrix4 (columns: across, palmNormal, forward)
+    const restForeAxisLocal = {};
+    const restHandAxisLocal = {};
+    const fingerCurlAxis = {};
+    const fingerSplayAxis = {};
+    const armLengths = {};
+    const morphMeshes = [];
+
+    const avatarShoulderMid = new THREE.Vector3(0, 1.40, 0);
+    const liveShoulderMid = new THREE.Vector3(0, 1.40, 0);
+    const restHipsPos = new THREE.Vector3(0, 0.98, 0);
+    let avatarShoulderWidth = 0.34;
+    let smoothWeightShift = 0.0;
+    let smoothTorsoYaw = 0.0;
+    let smoothTorsoPitch = 0.0;
+    let elapsedTime = 0.0;
+
+    let latestPose = null;
+    let firstPosePending = true;
+    let mirrorMode = false;
+
+    function buildOrthonormalBasis(vForward, vAcrossHint) {
+      const f = vForward.clone().normalize();
+      const a = vAcrossHint.clone().addScaledVector(f, -vAcrossHint.dot(f));
+      if (a.lengthSq() < 1e-8) {
+        a.set(1, 0, 0);
+      } else {
+        a.normalize();
+      }
+      const n = new THREE.Vector3().crossVectors(f, a).normalize();
+      const m = new THREE.Matrix4();
+      m.makeBasis(a, n, f);
+      return m;
+    }
+
+    function recordBoneRest(name, childName) {
+      const b = bones[name];
+      if (!b) return;
+      restQuat[name] = b.quaternion.clone();
+      restWorldQuat[name] = b.getWorldQuaternion(new THREE.Quaternion());
+      if (childName && bones[childName]) {
+        const pA = b.getWorldPosition(new THREE.Vector3());
+        const pB = bones[childName].getWorldPosition(new THREE.Vector3());
+        const dir = pB.sub(pA);
+        if (dir.lengthSq() > 1e-8) {
+          restDirWorld[name] = dir.normalize();
+        }
+      }
+    }
+
+    function recordSideRest(side) {
+      const arm = bones[side + 'Arm'];
+      const fore = bones[side + 'ForeArm'];
+      const hand = bones[side + 'Hand'];
+      const idx1 = bones[side + 'HandIndex1'];
+      const mid1 = bones[side + 'HandMiddle1'];
+      const pnk1 = bones[side + 'HandPinky1'];
+      if (!arm || !fore || !hand || !idx1 || !mid1 || !pnk1) return;
+
+      const pArm = arm.getWorldPosition(new THREE.Vector3());
+      const pFore = fore.getWorldPosition(new THREE.Vector3());
+      const pHand = hand.getWorldPosition(new THREE.Vector3());
+      armLengths[side] = {
+        upper: pFore.distanceTo(pArm),
+        lower: pHand.distanceTo(pFore),
+      };
+
+      // Local longitudinal axis of ForeArm (used for anatomical pronation/supination twist)
+      const foreDirW = pHand.clone().sub(pFore).normalize();
+      restForeAxisLocal[side] = foreDirW.clone()
+        .applyQuaternion(restWorldQuat[side + 'ForeArm'].clone().invert())
+        .normalize();
+
+      // Exact rest-pose 3D orthonormal basis of the hand:
+      // forward = Hand -> Middle1, across = Pinky1 -> Index1
+      const pI = idx1.getWorldPosition(new THREE.Vector3());
+      const pM = mid1.getWorldPosition(new THREE.Vector3());
+      const pP = pnk1.getWorldPosition(new THREE.Vector3());
+      const vForward = pM.clone().sub(pHand).normalize();
+      const vAcross = pI.clone().sub(pP).normalize();
+      restHandBasis[side] = buildOrthonormalBasis(vForward, vAcross);
+      restHandAxisLocal[side] = vForward.clone()
+        .applyQuaternion(restWorldQuat[side + 'Hand'].clone().invert())
+        .normalize();
+
+      // Palm inward normal (-Y in T-pose, pointing INTO the palm so +curl folds fingers inward!)
+      const vI = pI.clone().sub(pHand).normalize();
+      const vP = pP.clone().sub(pHand).normalize();
+      const palmInward = side === 'Left'
+        ? new THREE.Vector3().crossVectors(vP, vI).normalize()
+        : new THREE.Vector3().crossVectors(vI, vP).normalize();
+
+      const names = ['Thumb', 'Index', 'Middle', 'Ring', 'Pinky'];
+      const towardPinky = pP.clone().sub(pI).normalize();
+      for (const f of names) {
+        for (let j = 1; j <= 3; j++) {
+          const bName = `${side}Hand${f}${j}`;
+          const cName = `${side}Hand${f}${j + 1}`;
+          recordBoneRest(bName, cName);
+          const b = bones[bName];
+          const dirW = restDirWorld[bName];
+          if (b && dirW) {
+            const invQ = restWorldQuat[bName].clone().invert();
+            // Real anatomy: 4 fingers flex toward palmInward; Thumb flexes ACROSS palm toward pinky!
+            const flexTarget = f === 'Thumb'
+              ? towardPinky.clone().addScaledVector(palmInward, 0.55).normalize()
+              : palmInward;
+            const worldCurl = new THREE.Vector3().crossVectors(dirW, flexTarget);
+            if (worldCurl.lengthSq() > 1e-6) {
+              fingerCurlAxis[bName] = worldCurl.normalize().applyQuaternion(invQ).normalize();
+            }
+            fingerSplayAxis[bName] = palmInward.clone().applyQuaternion(invQ).normalize();
+          }
+        }
+      }
+    }
+
+    const loader = new GLTFLoader();
+    loader.load(
+      './signia_avatar.glb',
+      (gltf) => {
+        avatarRoot = gltf.scene;
+        avatarRoot.traverse((obj) => {
+          obj.frustumCulled = false;
+          if (obj.isBone) bones[obj.name] = obj;
+          if (obj.isMesh && obj.morphTargetDictionary && obj.morphTargetInfluences) {
+            morphMeshes.push(obj);
+          }
+        });
+
+        scene.add(avatarRoot);
+        avatarRoot.updateMatrixWorld(true);
+
+        // Instant O(1) bone-based grounding so shoes rest cleanly at y = 0.00 (zero mobile CPU hitch!)
+        const toeBone = bones['LeftToe_End'] || bones['LeftToeBase'] || bones['LeftFoot'];
+        const topBone = bones['HeadTop_End'] || bones['Head'];
+        let bodyH = 1.68;
+        if (toeBone && topBone) {
+          const minY = Math.max(0.0, toeBone.getWorldPosition(new THREE.Vector3()).y - 0.04);
+          if (Math.abs(minY) > 0.005) {
+            avatarRoot.position.y -= minY;
+            avatarRoot.updateMatrixWorld(true);
+          }
+          const topY = topBone.getWorldPosition(new THREE.Vector3()).y;
+          bodyH = Math.max(1.45, Math.min(2.05, topY + 0.04));
+        }
+        fullBodyCenter.set(0, bodyH * 0.50, 0);
+        targetRadius = framingMode === 'full' ? bodyH * 1.96 : 1.48;
+        camRadius = targetRadius;
+
+        recordBoneRest('Hips', 'Spine');
+        recordBoneRest('Spine', 'Spine1');
+        recordBoneRest('Spine1', 'Spine2');
+        recordBoneRest('Spine2', 'Neck');
+        recordBoneRest('Neck', 'Head');
+        recordBoneRest('Head', 'HeadTop_End');
+        recordBoneRest('LeftEye', null);
+        recordBoneRest('RightEye', null);
+        recordBoneRest('LeftUpLeg', 'LeftLeg');
+        recordBoneRest('LeftLeg', 'LeftFoot');
+        recordBoneRest('LeftFoot', 'LeftToeBase');
+        recordBoneRest('RightUpLeg', 'RightLeg');
+        recordBoneRest('RightLeg', 'RightFoot');
+        recordBoneRest('RightFoot', 'RightToeBase');
+        recordBoneRest('LeftShoulder', 'LeftArm');
+        recordBoneRest('RightShoulder', 'RightArm');
+        recordBoneRest('LeftArm', 'LeftForeArm');
+        recordBoneRest('LeftForeArm', 'LeftHand');
+        recordBoneRest('LeftHand', 'LeftHandMiddle1');
+        recordBoneRest('RightArm', 'RightForeArm');
+        recordBoneRest('RightForeArm', 'RightHand');
+        recordBoneRest('RightHand', 'RightHandMiddle1');
+        recordSideRest('Left');
+        recordSideRest('Right');
+
+        if (bones['Hips']) {
+          restHipsPos.copy(bones['Hips'].position);
+        }
+
+        // Measure real avatar shoulder midpoint & width in meters for exact IK contact
+        const lArm = bones['LeftArm'];
+        const rArm = bones['RightArm'];
+        if (lArm && rArm) {
+          const pL = lArm.getWorldPosition(new THREE.Vector3());
+          const pR = rArm.getWorldPosition(new THREE.Vector3());
+          avatarShoulderMid.copy(pL).add(pR).multiplyScalar(0.5);
+          liveShoulderMid.copy(avatarShoulderMid);
+          avatarShoulderWidth = Math.max(0.22, pL.distanceTo(pR));
+        }
+
+        const head = bones['Head'];
+        const spine = bones['Spine2'] || bones['Spine1'] || bones['Spine'];
+        if (head && spine) {
+          const hp = head.getWorldPosition(new THREE.Vector3());
+          const sp = spine.getWorldPosition(new THREE.Vector3());
+          upperBodyCenter.set(0, sp.y + (hp.y - sp.y) * 0.52, 0);
+        }
+        updateCamera();
+
+        applyRelaxedDefault();
+        loadingEl.classList.add('hidden');
+        if (window.SigniaBridge && window.SigniaBridge.onReady) {
+          window.SigniaBridge.onReady();
+        }
+      },
+      undefined,
+      (err) => {
+        console.error('GLB load error:', err);
+        loadingEl.textContent = 'No se pudo cargar el modelo 3D';
+      }
+    );
+
+    const _vA = new THREE.Vector3();
+    const _vB = new THREE.Vector3();
+    const _qDelta = new THREE.Quaternion();
+    const _qWorld = new THREE.Quaternion();
+    const _qParentWorld = new THREE.Quaternion();
+    const _qLocal = new THREE.Quaternion();
+    const _qSwing = new THREE.Quaternion();
+    const _qTwist = new THREE.Quaternion();
+    const _euler = new THREE.Euler();
+
+    function toNormalizedDir(arr, mirror) {
+      if (!arr || arr.length < 3) return new THREE.Vector3();
+      // Signia AvatarPose3D: +X left, +Y down, -Z forward
+      // Three.js GLB human facing +Z: +X left, +Y up, +Z forward
+      return new THREE.Vector3(mirror ? -arr[0] : arr[0], -arr[1], -arr[2]);
+    }
+
+    function toAvatarWorldPos(arr, mirror) {
+      const v = toNormalizedDir(arr, mirror);
+      return liveShoulderMid.clone().addScaledVector(v, avatarShoulderWidth);
+    }
+
+    /**
+     * Exact 2-bone Analytical Inverse Kinematics (Law of Cosines):
+     * Places the wrist at `targetPos` in real world meters while keeping
+     * the elbow smoothly aligned toward `polePos` with zero hyperextension.
+     */
+    function solveTwoBoneIK(shoulderPos, targetPos, polePos, L1, L2) {
+      const toTarget = targetPos.clone().sub(shoulderPos);
+      let d = toTarget.length();
+      const maxReach = (L1 + L2) * 0.992;
+      const minReach = Math.abs(L1 - L2) + 0.04;
+      if (d < 1e-5) {
+        return shoulderPos.clone().add(new THREE.Vector3(0, -L1, 0.05));
+      }
+      const dir = toTarget.clone().divideScalar(d);
+      d = Math.max(minReach, Math.min(maxReach, d));
+
+      // Law of cosines for angle at shoulder
+      const cosA = Math.max(-1, Math.min(1, (L1 * L1 + d * d - L2 * L2) / (2 * L1 * d)));
+      const sinA = Math.sqrt(Math.max(0, 1 - cosA * cosA));
+
+      // Bend plane perpendicular to `dir`, steered toward `polePos` (natural elbow hint)
+      const toPole = polePos.clone().sub(shoulderPos);
+      const bendDir = toPole.addScaledVector(dir, -toPole.dot(dir));
+      if (bendDir.lengthSq() < 1e-6) {
+        bendDir.set(0, -1, -0.3).addScaledVector(dir, -dir.y * -1);
+      }
+      bendDir.normalize();
+
+      return shoulderPos.clone()
+        .addScaledVector(dir, L1 * cosA)
+        .addScaledVector(bendDir, L1 * sinA);
+    }
+
+    function aimBoneWorld(boneName, targetDirWorld, alpha) {
+      const b = bones[boneName];
+      const rDir = restDirWorld[boneName];
+      const rWorldQ = restWorldQuat[boneName];
+      if (!b || !rDir || !rWorldQ || !b.parent) return;
+      const dir = targetDirWorld.clone();
+      if (dir.lengthSq() < 1e-7) return;
+      dir.normalize();
+      _qDelta.setFromUnitVectors(rDir, dir);
+      _qWorld.copy(_qDelta).multiply(rWorldQ);
+      b.parent.getWorldQuaternion(_qParentWorld);
+      _qLocal.copy(_qParentWorld).invert().multiply(_qWorld);
+      b.quaternion.slerp(_qLocal, alpha);
+      b.updateMatrixWorld(true);
+    }
+
+    /**
+     * Swing-Twist decomposition of quaternion `q` around unit `axis`:
+     * q = swing * twist, where `twist` rotates purely around `axis`.
+     */
+    function decomposeSwingTwist(q, axis, outSwing, outTwist) {
+      const dot = q.x * axis.x + q.y * axis.y + q.z * axis.z;
+      outTwist.set(axis.x * dot, axis.y * dot, axis.z * dot, q.w);
+      if (outTwist.lengthSq() < 1e-8) {
+        outTwist.identity();
+      } else {
+        outTwist.normalize();
+      }
+      outSwing.copy(q).multiply(outTwist.clone().invert()).normalize();
+    }
+
+    function clampQuaternionAngle(q, maxAngleRad) {
+      const qn = q.clone().normalize();
+      if (qn.w < 0) qn.set(-qn.x, -qn.y, -qn.z, -qn.w);
+      const angle = 2 * Math.acos(Math.max(-1, Math.min(1, qn.w)));
+      if (angle <= maxAngleRad || angle < 1e-5) return qn;
+      const s = Math.sin(maxAngleRad * 0.5) / Math.sin(angle * 0.5);
+      return new THREE.Quaternion(qn.x * s, qn.y * s, qn.z * s, Math.cos(maxAngleRad * 0.5));
+    }
+
+    function applyRelaxedDefault() {
+      aimBoneWorld('LeftArm', new THREE.Vector3(0.24, -0.96, 0.10), 1.0);
+      aimBoneWorld('LeftForeArm', new THREE.Vector3(0.06, -0.96, 0.24), 1.0);
+      aimBoneWorld('RightArm', new THREE.Vector3(-0.24, -0.96, 0.10), 1.0);
+      aimBoneWorld('RightForeArm', new THREE.Vector3(-0.06, -0.96, 0.24), 1.0);
+      setMorph('mouthSmile', 0.22);
+    }
+
+    function computeBiomechanicalThumb(hand, mirror) {
+      if (!hand || hand.length < 21) return { curls: [0.06, 0.08, 0.08], opp: 0.0 };
+      const pt = (i) => new THREE.Vector3(mirror ? -hand[i][0] : hand[i][0], -hand[i][1], -hand[i][2]);
+      const p0 = pt(0), p1 = pt(1), p2 = pt(2), p3 = pt(3), p4 = pt(4);
+      const p5 = pt(5), p9 = pt(9);
+      const palmLen = Math.max(p9.distanceTo(p0), 1e-4);
+
+      function segAngle(a, b) {
+        if (a.lengthSq() < 1e-8 || b.lengthSq() < 1e-8) return 0.0;
+        return Math.acos(Math.max(-1, Math.min(1, a.clone().normalize().dot(b.clone().normalize()))));
+      }
+
+      // Measure real thumb flexion from CMC(1)->MCP(2)->IP(3)->TIP(4)
+      const v12 = p2.clone().sub(p1);
+      const v23 = p3.clone().sub(p2);
+      const v34 = p4.clone().sub(p3);
+      const aMcp = segAngle(v12, v23);
+      const aIp = segAngle(v23, v34);
+
+      // Thumb is tucked across palm only when tip(4) approaches middle/index base (5/9)
+      const tipToMidBase = p4.distanceTo(p9) / palmLen;
+      const tipToIdxBase = p4.distanceTo(p5) / palmLen;
+      const tuck = Math.max(0, Math.min(1.0, (0.68 - Math.min(tipToMidBase, tipToIdxBase)) * 2.2));
+
+      // Keep open-hand thumb natural & visible; smoothly oppose across fist when tucked
+      const c1 = Math.min(0.65, tuck * 0.55);
+      const c2 = Math.min(0.95, Math.max(aMcp * 0.85, tuck * 0.72));
+      const c3 = Math.min(1.05, Math.max(aIp * 0.90, tuck * 0.82));
+      return { curls: [c1, c2, c3], opp: tuck };
+    }
+
+    function computeBiomechanicalFinger(hand, mcpIdx, pipIdx, dipIdx, tipIdx, handForward, handAcross, mirror, fingerOrder, isResting) {
+      // Real human anatomical ulnar cascade (Index -> Middle -> Ring -> Pinky):
+      // human fingers are NEVER laser-straight; tendon tone creates a progressive soft curve.
+      const cascade = fingerOrder * 0.042; // 0.00 (Index), 0.042 (Mid), 0.084 (Ring), 0.126 (Pinky)
+      if (isResting || !hand || hand.length < 21) {
+        // Natural relaxed human hanging hand (soft curved fingers, never stiff wooden planks)
+        return {
+          curls: [0.24 + cascade * 1.1, 0.42 + cascade * 1.35, 0.22 + cascade * 0.85],
+          splay: mcpIdx === 5 ? -0.09 : (mcpIdx === 13 ? 0.08 : (mcpIdx === 17 ? 0.14 : 0.0)),
+        };
+      }
+      const pt = (i) => new THREE.Vector3(mirror ? -hand[i][0] : hand[i][0], -hand[i][1], -hand[i][2]);
+      const p0 = pt(0), pM = pt(mcpIdx), pP = pt(pipIdx), pD = pt(dipIdx), pT = pt(tipIdx);
+
+      const segAngle = (a, b) => {
+        if (a.lengthSq() < 1e-8 || b.lengthSq() < 1e-8) return 0.0;
+        const dot = Math.max(-1, Math.min(1, a.clone().normalize().dot(b.clone().normalize())));
+        return Math.acos(dot);
+      };
+
+      // Exact real 3D inter-phalanx flexion angles from the human signer's 21 landmarks
+      const vPalm = pM.clone().sub(p0);
+      const vProx = pP.clone().sub(pM);
+      const vMid  = pD.clone().sub(pP);
+      const vDist = pT.clone().sub(pD);
+
+      const rawMcp = Math.max(0.0, segAngle(vPalm, vProx) - 0.14);
+      const rawPip = Math.max(0.0, segAngle(vProx, vMid)  - 0.06);
+      const rawDip = Math.max(0.0, segAngle(vMid,  vDist) - 0.05);
+
+      // True fist reinforcement when fingertip folds tightly inside palm
+      const tipToWrist = pT.distanceTo(p0);
+      const pipToWrist = Math.max(pP.distanceTo(p0), 1e-4);
+      const fistBoost = tipToWrist < pipToWrist * 0.96
+        ? Math.min(1.0, (pipToWrist * 0.96 - tipToWrist) / (pipToWrist * 0.35))
+        : 0.0;
+
+      // Subtle living tendon micro-motion (phase-shifted per finger so hands feel alive)
+      const microBreath = Math.sin(elapsedTime * 1.45 + fingerOrder * 0.55) * 0.018;
+
+      // Natural anatomical baseline curve (ulnar cascade) + exact human signer joint angles:
+      // keeps open fingers gently curved & human (never rigid sticks) while keeping pointing index crisp.
+      const baseMcp = 0.08 + cascade * 0.72 + microBreath;
+      const basePip = 0.14 + cascade * 0.95 + microBreath * 1.2;
+      const baseDip = 0.09 + cascade * 0.65;
+
+      const mcpFlex = Math.min(1.52, Math.max(baseMcp, rawMcp * 0.90, fistBoost * 1.38));
+      const pipFlex = Math.min(1.78, Math.max(basePip, rawPip * 1.02, fistBoost * 1.62));
+      const dipFlex = Math.min(1.22, Math.max(baseDip, rawDip * 0.92, pipFlex * 0.48));
+
+      // Compute real inter-finger spread relative to the Middle finger (mcp 9 -> pip 10):
+      // The GLB T-pose starts with fingers fanned wide apart; pull them cleanly TOGETHER (adducted)
+      // when the human signer holds a compact/flat hand (Hola, Gracias, Buenos días, Familia).
+      const pMidMcp = pt(9), pMidPip = pt(10);
+      const vMidRef = pMidPip.clone().sub(pMidMcp);
+      let spreadAngle = 0.0;
+      if (vProx.lengthSq() > 1e-7 && vMidRef.lengthSq() > 1e-7 && mcpIdx !== 9) {
+        const dotM = Math.max(-1, Math.min(1, vProx.clone().normalize().dot(vMidRef.clone().normalize())));
+        spreadAngle = Math.acos(dotM);
+      }
+
+      // Adduction bias cancels the GLB's wide T-pose splay unless the signer actively spreads wide (> 22°)
+      // Positive splay = toward Index/Thumb; negative = toward Pinky (mapped per-side when applied).
+      const ligamentDamp = Math.max(0.0, 1.0 - mcpFlex / 0.95);
+      const isWideSpread = Math.max(0.0, Math.min(1.0, (spreadAngle - 0.24) / 0.26));
+      let splay = 0.0;
+      if (mcpIdx === 5) {
+        // Index: pull inward toward Middle (-0.11 rad) when compact, open slightly only if wide spread
+        splay = (-0.11 + isWideSpread * 0.14) * ligamentDamp;
+      } else if (mcpIdx === 13) {
+        // Ring: pull inward toward Middle (+0.09 rad) when compact
+        splay = (0.09 - isWideSpread * 0.11) * ligamentDamp;
+      } else if (mcpIdx === 17) {
+        // Pinky: pull inward toward Ring/Middle (+0.16 rad) when compact
+        splay = (0.16 - isWideSpread * 0.16) * ligamentDamp;
+      }
+
+      return { curls: [mcpFlex, pipFlex, dipFlex], splay };
+    }
+
+    /**
+     * Real 3D Body Collision Solver:
+     * Resolves wrist & palm penetration against the live Head/Glasses ellipsoid
+     * and the live Torso/Chest capsule along the true shortest surface normal
+     * (pushing temple-side signs sideways out of the glasses, never in front of the eyes!).
+     */
+    function resolveBodyCollisions(pointWorld, marginRadius) {
+      const p = pointWorld.clone();
+
+      // 1. Head + Face + Glasses Ellipsoid Collision
+      const headBone = bones['Head'];
+      if (headBone) {
+        const headCenter = headBone.getWorldPosition(new THREE.Vector3());
+        headCenter.y += 0.075; // center of cranium/eyes/glasses
+        headCenter.z += 0.030; // glasses protrude slightly forward
+        const rx = 0.105 + marginRadius;
+        const ry = 0.125 + marginRadius;
+        const rz = 0.125 + marginRadius;
+        const dx = p.x - headCenter.x;
+        const dy = p.y - headCenter.y;
+        const dz = p.z - headCenter.z;
+        const nx = dx / rx;
+        const ny = dy / ry;
+        const nz = dz / rz;
+        const d2 = nx * nx + ny * ny + nz * nz;
+        if (d2 < 1.0 && d2 > 1e-6) {
+          const d = Math.sqrt(d2);
+          // Push out cleanly along the ellipsoid surface normal (preserves lateral temple placement!)
+          const scale = 1.0 / d;
+          p.x = headCenter.x + dx * scale;
+          p.y = headCenter.y + dy * scale;
+          p.z = headCenter.z + dz * scale;
+        }
+      }
+
+      // 2. Torso / Chest / Ribs Capsule Collision (segment from Spine to Spine2/Neck)
+      const spineBot = bones['Spine'] || bones['Hips'];
+      const spineTop = bones['Neck'] || bones['Spine2'];
+      if (spineBot && spineTop) {
+        const a = spineBot.getWorldPosition(new THREE.Vector3());
+        const b = spineTop.getWorldPosition(new THREE.Vector3());
+        const ab = b.clone().sub(a);
+        const abLenSq = Math.max(ab.lengthSq(), 1e-6);
+        const t = Math.max(0.0, Math.min(1.0, p.clone().sub(a).dot(ab) / abLenSq));
+        const closest = a.clone().addScaledVector(ab, t);
+        // Chest is slightly wider in X and deeper in Z than waist
+        const torsoRx = (0.125 + 0.032 * t) + marginRadius;
+        const torsoRz = (0.105 + 0.028 * t) + marginRadius;
+        const dx = p.x - closest.x;
+        const dz = p.z - closest.z;
+        const nx = dx / torsoRx;
+        const nz = dz / torsoRz;
+        const d2 = nx * nx + nz * nz;
+        if (d2 < 1.0 && d2 > 1e-6) {
+          const d = Math.sqrt(d2);
+          const scale = 1.0 / d;
+          p.x = closest.x + dx * scale;
+          p.z = closest.z + Math.max(dz * scale, dz >= -0.02 ? torsoRz * 0.85 : dz * scale);
+        }
+      }
+
+      return p;
+    }
+
+    function applyClavicle(side, targetWrist, isResting, alpha) {
+      const clav = bones[side + 'Shoulder'];
+      const rQ = restQuat[side + 'Shoulder'];
+      if (!clav || !rQ) return;
+      const sideSign = side === 'Left' ? 1.0 : -1.0;
+      if (isResting) {
+        clav.quaternion.slerp(rQ, alpha);
+        clav.updateMatrixWorld(true);
+        return;
+      }
+      // Real human scapulohumeral rhythm: raising or crossing the arm elevates & protracts the clavicle
+      const elev = Math.max(0, Math.min(1.0, (targetWrist.y - (avatarShoulderMid.y - 0.08)) / (avatarShoulderWidth * 1.1)));
+      const cross = Math.max(0, Math.min(1.0, (sideSign * (avatarShoulderMid.x + sideSign * avatarShoulderWidth * 0.5 - targetWrist.x)) / (avatarShoulderWidth * 1.1)));
+      const forward = Math.max(0, Math.min(1.0, (targetWrist.z - avatarShoulderMid.z) / 0.35));
+
+      // Subtle clavicle elevation (+Z for left, -Z for right) & protraction (+Y for left, -Y for right)
+      _qDelta.setFromEuler(_euler.set(
+        -0.08 * elev,
+        sideSign * (0.14 * cross + 0.08 * forward),
+        -sideSign * (0.20 * elev),
+        'YXZ'
+      ));
+      _qLocal.copy(rQ).multiply(_qDelta);
+      clav.quaternion.slerp(_qLocal, alpha);
+      clav.updateMatrixWorld(true);
+    }
+
+    function applyArm(side, shArr, elArr, wrArr, handArr, mirror, alpha) {
+      const armBone = bones[side + 'Arm'];
+      const foreBone = bones[side + 'ForeArm'];
+      const handBone = bones[side + 'Hand'];
+      const lens = armLengths[side];
+      if (!armBone || !foreBone || !handBone || !lens) return;
+
+      const sideSign = side === 'Left' ? 1.0 : -1.0;
+
+      // Convert normalized wrist & elbow hints to exact avatar world meters
+      const targetWrist = toAvatarWorldPos(wrArr, mirror);
+      const poleElbow = toAvatarWorldPos(elArr, mirror);
+
+      const isResting = targetWrist.y < liveShoulderMid.y - avatarShoulderWidth * 0.66 &&
+          (targetWrist.x - liveShoulderMid.x) * sideSign < avatarShoulderWidth * 0.85;
+
+      // 0. Biomechanical Clavicle / Scapula coupling BEFORE solving 2-bone IK
+      applyClavicle(side, targetWrist, isResting, alpha);
+      const shoulderPos = armBone.getWorldPosition(new THREE.Vector3());
+
+      // Real 3D Body/Head/Glasses/Torso Collision Resolution (wrist + palm center!)
+      if (isResting) {
+        // Natural relaxed human standing arm: slight gentle elbow bend, cleanly clear of hip/thigh
+        targetWrist.x = liveShoulderMid.x + sideSign * avatarShoulderWidth * 0.88;
+        targetWrist.y = liveShoulderMid.y - (lens.upper + lens.lower) * 0.88;
+        targetWrist.z = liveShoulderMid.z + 0.06;
+        poleElbow.x = liveShoulderMid.x + sideSign * avatarShoulderWidth * 0.80;
+        poleElbow.y = liveShoulderMid.y - lens.upper * 0.90;
+        poleElbow.z = liveShoulderMid.z - 0.06;
+      } else {
+        // 1. Resolve wrist directly against head/glasses ellipsoid & torso capsule
+        targetWrist.copy(resolveBodyCollisions(targetWrist, 0.032));
+
+        // 2. Also resolve estimated palm center so fingers NEVER stab into glasses, face, or chest
+        if (handArr && handArr.length >= 21) {
+          const pH0 = toNormalizedDir(handArr[0], mirror);
+          const pH9 = toNormalizedDir(handArr[9], mirror);
+          const palmDir = pH9.sub(pH0);
+          if (palmDir.lengthSq() > 1e-7) {
+            palmDir.normalize();
+            const estPalm = targetWrist.clone().addScaledVector(palmDir, 0.085);
+            const resolvedPalm = resolveBodyCollisions(estPalm, 0.036);
+            const push = resolvedPalm.sub(estPalm);
+            if (push.lengthSq() > 1e-7) {
+              targetWrist.add(push);
+            }
+          }
+        }
+
+        poleElbow.x = liveShoulderMid.x + sideSign * Math.max(
+          avatarShoulderWidth * 0.65,
+          Math.abs(poleElbow.x - liveShoulderMid.x)
+        );
+        poleElbow.y = Math.min(poleElbow.y, liveShoulderMid.y - 0.14);
+      }
+
+      // 1. Exact 2-bone Analytical IK for Arm + ForeArm
+      const solvedElbow = solveTwoBoneIK(shoulderPos, targetWrist, poleElbow, lens.upper, lens.lower);
+      aimBoneWorld(side + 'Arm', solvedElbow.clone().sub(shoulderPos), alpha);
+
+      // Compute ForeArm's neutral IK orientation (without prior frame's twist)
+      const foreDir = targetWrist.clone().sub(solvedElbow).normalize();
+      _qDelta.setFromUnitVectors(restDirWorld[side + 'ForeArm'], foreDir);
+      const qForeNeutralW = _qDelta.clone().multiply(restWorldQuat[side + 'ForeArm']);
+      armBone.getWorldQuaternion(_qParentWorld);
+      const qForeNeutralLocal = _qParentWorld.clone().invert().multiply(qForeNeutralW).normalize();
+
+      // 2. Full 3D Palm Orientation with TRUE Rest-Delta Forearm Twist-Swing Distribution
+      if (handArr && handArr.length >= 21 && restHandBasis[side] && restHandAxisLocal[side]) {
+        const pH0 = toNormalizedDir(handArr[0], mirror);
+        const pH5 = toNormalizedDir(handArr[5], mirror);
+        const pH9 = toNormalizedDir(handArr[9], mirror);
+        const pH17 = toNormalizedDir(handArr[17], mirror);
+
+        const targetForward = pH9.clone().sub(pH0);
+        const targetAcross = pH5.clone().sub(pH17);
+        if (targetForward.lengthSq() > 1e-7 && targetAcross.lengthSq() > 1e-7) {
+          const targetBasis = buildOrthonormalBasis(targetForward, targetAcross);
+          const restBasisInv = restHandBasis[side].clone().transpose();
+          const deltaMat = new THREE.Matrix4().multiplyMatrices(targetBasis, restBasisInv);
+          const qHandDeltaW = new THREE.Quaternion().setFromRotationMatrix(deltaMat);
+          const qDesiredHandW = qHandDeltaW.multiply(restWorldQuat[side + 'Hand']);
+
+          // Exact WORLD-SPACE Swing-Twist decomposition around the real elbow->wrist axis `foreDir`:
+          // Immune to any local bone axis differences between ForeArm and Hand!
+          const rH = restQuat[side + 'Hand'];
+          const qNeutralHandW = qForeNeutralW.clone().multiply(rH);
+          const qWristDeltaW = qDesiredHandW.clone().multiply(qNeutralHandW.clone().invert()).normalize();
+
+          decomposeSwingTwist(qWristDeltaW, foreDir, _qSwing, _qTwist);
+
+          // Apply 82% of pronation/supination twist directly to ForeArm in world space
+          const qForeTwistW = new THREE.Quaternion().identity().slerp(_qTwist, 0.82);
+          const qForeTwistedW = qForeTwistW.multiply(qForeNeutralW).normalize();
+          const qForeTargetLocal = _qParentWorld.clone().invert().multiply(qForeTwistedW).normalize();
+          foreBone.quaternion.slerp(qForeTargetLocal, alpha);
+          foreBone.updateMatrixWorld(true);
+
+          // Softly damped remaining wrist swing clamped strictly to <= 32° (0.56 rad)
+          // so the single-joint wrist NEVER breaks, pinches, or bends like a claw!
+          const qActualForeW = foreBone.getWorldQuaternion(new THREE.Quaternion());
+          const qActualNeutralHandW = qActualForeW.clone().multiply(rH);
+          const qRemDeltaLocal = qActualNeutralHandW.clone().invert().multiply(qDesiredHandW).normalize();
+          const qDampedRem = new THREE.Quaternion().identity().slerp(qRemDeltaLocal, 0.65);
+          const qClampedRem = clampQuaternionAngle(qDampedRem, 0.56);
+          const qSafeHandLocal = rH.clone().multiply(qClampedRem).normalize();
+          handBone.quaternion.slerp(qSafeHandLocal, alpha);
+          handBone.updateMatrixWorld(true);
+        } else {
+          foreBone.quaternion.slerp(qForeNeutralLocal, alpha);
+          foreBone.updateMatrixWorld(true);
+        }
+
+        // 3. Direct 3D Anatomical Phalanx Articulation (exact real-angle flexion + splay)
+        const hFwdN = targetForward.clone().normalize();
+        const hAcrN = targetAcross.clone().normalize();
+
+        const fingers = [
+          { name: 'Thumb', idxs: [1, 2, 3, 4], scale: 0.72, isThumb: true, order: 0 },
+          { name: 'Index', idxs: [5, 6, 7, 8], scale: 1.0, isThumb: false, order: 0 },
+          { name: 'Middle', idxs: [9, 10, 11, 12], scale: 1.0, isThumb: false, order: 1 },
+          { name: 'Ring', idxs: [13, 14, 15, 16], scale: 1.0, isThumb: false, order: 2 },
+          { name: 'Pinky', idxs: [17, 18, 19, 20], scale: 1.0, isThumb: false, order: 3 },
+        ];
+
+        for (const f of fingers) {
+          const m = f.isThumb
+            ? (isResting ? { curls: [0.18, 0.24, 0.20], opp: 0.2 } : computeBiomechanicalThumb(handArr, mirror))
+            : computeBiomechanicalFinger(
+                handArr, f.idxs[0], f.idxs[1], f.idxs[2], f.idxs[3],
+                hFwdN, hAcrN, mirror, f.order, isResting
+              );
+
+          for (let j = 1; j <= 3; j++) {
+            const bName = `${side}Hand${f.name}${j}`;
+            const b = bones[bName];
+            const rQ = restQuat[bName];
+            const cAxis = fingerCurlAxis[bName];
+            const sAxis = fingerSplayAxis[bName];
+            if (!b || !rQ || !cAxis) continue;
+
+            const curlAngle = m.curls[j - 1] * f.scale;
+            _qDelta.setFromAxisAngle(cAxis, curlAngle);
+            if (j === 1 && sAxis && !f.isThumb && Math.abs(m.splay) > 1e-4) {
+              // +splay pulls toward Index/Thumb; -splay pulls toward Pinky
+              const splayAngle = side === 'Left' ? m.splay : -m.splay;
+              const qSplay = new THREE.Quaternion().setFromAxisAngle(sAxis, splayAngle);
+              _qDelta.premultiply(qSplay);
+            }
+            _qLocal.copy(rQ).multiply(_qDelta);
+            b.quaternion.slerp(_qLocal, alpha);
+          }
+        }
+      } else {
+        foreBone.quaternion.slerp(qForeNeutralLocal, alpha);
+        foreBone.updateMatrixWorld(true);
+      }
+    }
+
+    function setMorph(name, value) {
+      const clamped = Math.max(0, Math.min(1, value));
+      for (const m of morphMeshes) {
+        const idx = m.morphTargetDictionary[name];
+        if (idx !== undefined) {
+          m.morphTargetInfluences[idx] = clamped;
+        }
+      }
+    }
+
+    function applyFullBodyLife(pose, dt, elapsed) {
+      if (!avatarRoot) return;
+      const bodyAlpha = Math.min(1.0, Math.max(0.14, dt * 8.0));
+
+      // Physiological thoracic breathing (~0.24 Hz, ~4.2s per cycle) + gentle living sway
+      const breath = Math.sin(elapsed * 1.50);
+      const idleSway = Math.sin(elapsed * 0.52) * 0.35 + Math.sin(elapsed * 0.27) * 0.20;
+
+      // Estimate active hand reach & elevation from the live LSC pose so the whole body responds
+      let reachX = 0.0;
+      let reachY = 0.0;
+      let activeCount = 0;
+      const brow = pose ? (pose.br ?? 0.0) : 0.0;
+      const smile = pose ? (pose.sm ?? 0.18) : 0.18;
+
+      if (pose) {
+        const lw = mirrorMode ? pose.rw : pose.lw;
+        const rw = mirrorMode ? pose.lw : pose.rw;
+        if (lw && lw.length >= 3 && lw[1] < 0.62) {
+          reachX += mirrorMode ? -lw[0] : lw[0];
+          reachY += Math.max(0, 0.65 - lw[1]);
+          activeCount++;
+        }
+        if (rw && rw.length >= 3 && rw[1] < 0.62) {
+          reachX += mirrorMode ? -rw[0] : rw[0];
+          reachY += Math.max(0, 0.65 - rw[1]);
+          activeCount++;
+        }
+      }
+      if (activeCount > 0) {
+        reachX /= activeCount;
+        reachY /= activeCount;
+      }
+
+      // Smooth center-of-mass weight shift & natural torso engagement
+      const targetWeight = Math.max(-1.0, Math.min(1.0, idleSway * 0.45 + reachX * 0.65));
+      const targetTorsoYaw = Math.max(-0.14, Math.min(0.14, reachX * 0.14 + Math.sin(elapsed * 0.38) * 0.018));
+      const questionLean = brow < -0.3 ? 0.065 : 0.0;
+      const warmOpen = smile > 0.45 ? -0.022 : 0.0;
+      const targetTorsoPitch = questionLean + warmOpen + reachY * 0.024;
+
+      smoothWeightShift += (targetWeight - smoothWeightShift) * bodyAlpha;
+      smoothTorsoYaw += (targetTorsoYaw - smoothTorsoYaw) * bodyAlpha;
+      smoothTorsoPitch += (targetTorsoPitch - smoothTorsoPitch) * bodyAlpha;
+
+      // 1. Pelvis / Hips: subtle natural weight transfer & micro vertical breathing settle
+      const hips = bones['Hips'];
+      if (hips && restQuat['Hips']) {
+        hips.position.set(
+          restHipsPos.x + smoothWeightShift * 0.016,
+          restHipsPos.y - Math.abs(smoothWeightShift) * 0.005 - breath * 0.0018,
+          restHipsPos.z + smoothTorsoPitch * 0.014
+        );
+        _qDelta.setFromEuler(_euler.set(
+          smoothTorsoPitch * 0.16,
+          smoothTorsoYaw * 0.32,
+          -smoothWeightShift * 0.028,
+          'YXZ'
+        ));
+        _qLocal.copy(restQuat['Hips']).multiply(_qDelta);
+        hips.quaternion.slerp(_qLocal, bodyAlpha);
+      }
+
+      // 2. Grounded Standing Legs (natural asymmetric contrapposto + knee micro-flex + flat planted feet)
+      const applyStandingLeg = (side, sideSign) => {
+        const up = bones[side + 'UpLeg'];
+        const knee = bones[side + 'Leg'];
+        const foot = bones[side + 'Foot'];
+        if (!up || !knee || !foot || !restQuat[side + 'UpLeg']) return;
+
+        // Subtle human contrapposto: left leg softly relaxed slightly forward/outward,
+        // right leg gently planted supporting weight, shifting smoothly with the sign
+        const baseBias = sideSign > 0 ? 0.25 : 0.0;
+        const unload = Math.max(0, baseBias - sideSign * smoothWeightShift * 0.85);
+        const kneeBend = 0.032 + unload * 0.062;
+        const hipPitch = -kneeBend * 0.56 - (sideSign > 0 ? 0.025 : -0.01);
+        const hipRoll = sideSign * (0.032 - smoothWeightShift * 0.022);
+        const hipYaw = sideSign * (sideSign > 0 ? 0.10 : 0.06);
+
+        _qDelta.setFromEuler(_euler.set(hipPitch, hipYaw, hipRoll, 'YXZ'));
+        _qLocal.copy(restQuat[side + 'UpLeg']).multiply(_qDelta);
+        up.quaternion.slerp(_qLocal, bodyAlpha);
+
+        _qDelta.setFromEuler(_euler.set(kneeBend, 0, 0, 'YXZ'));
+        _qLocal.copy(restQuat[side + 'Leg']).multiply(_qDelta);
+        knee.quaternion.slerp(_qLocal, bodyAlpha);
+
+        // Counter-pitch ankle so shoe sole stays planted flat on the studio floor
+        _qDelta.setFromEuler(_euler.set(-kneeBend * 0.46 + (sideSign > 0 ? 0.02 : -0.01), 0, -hipRoll * 0.72, 'YXZ'));
+        _qLocal.copy(restQuat[side + 'Foot']).multiply(_qDelta);
+        foot.quaternion.slerp(_qLocal, bodyAlpha);
+      };
+      applyStandingLeg('Left', 1.0);
+      applyStandingLeg('Right', -1.0);
+
+      // 3. Spine -> Spine1 -> Spine2: organic counter-balance, thoracic breathing & sign engagement
+      const hp = pose ? (pose.hp || 0) * 0.72 : 0;
+      const hy = pose ? ((mirrorMode ? -(pose.hy || 0) : (pose.hy || 0))) * 0.80 : 0;
+      const hr = pose ? ((mirrorMode ? -(pose.hr || 0) : (pose.hr || 0))) * 0.60 : 0;
+
+      if (bones['Spine'] && restQuat['Spine']) {
+        _qDelta.setFromEuler(_euler.set(
+          smoothTorsoPitch * 0.30 + breath * 0.006,
+          smoothTorsoYaw * 0.34,
+          smoothWeightShift * 0.020,
+          'YXZ'
+        ));
+        _qLocal.copy(restQuat['Spine']).multiply(_qDelta);
+        bones['Spine'].quaternion.slerp(_qLocal, bodyAlpha);
+      }
+      if (bones['Spine1'] && restQuat['Spine1']) {
+        _qDelta.setFromEuler(_euler.set(
+          smoothTorsoPitch * 0.32 - breath * 0.014,
+          smoothTorsoYaw * 0.34 + hy * 0.08,
+          smoothWeightShift * 0.014,
+          'YXZ'
+        ));
+        _qLocal.copy(restQuat['Spine1']).multiply(_qDelta);
+        bones['Spine1'].quaternion.slerp(_qLocal, bodyAlpha);
+      }
+      if (bones['Spine2'] && restQuat['Spine2']) {
+        _qDelta.setFromEuler(_euler.set(
+          hp * 0.14 + smoothTorsoPitch * 0.38 - breath * 0.012,
+          hy * 0.16 + smoothTorsoYaw * 0.32,
+          hr * 0.10 + smoothWeightShift * 0.010,
+          'YXZ'
+        ));
+        _qLocal.copy(restQuat['Spine2']).multiply(_qDelta);
+        bones['Spine2'].quaternion.slerp(_qLocal, bodyAlpha);
+      }
+
+      // Refresh world matrices so arms & clavicles solve IK from the REAL moving shoulders!
+      avatarRoot.updateMatrixWorld(true);
+      const lArm = bones['LeftArm'];
+      const rArm = bones['RightArm'];
+      if (lArm && rArm) {
+        const pL = lArm.getWorldPosition(_vA);
+        const pR = rArm.getWorldPosition(_vB);
+        liveShoulderMid.copy(pL).add(pR).multiplyScalar(0.5);
+      }
+    }
+
+    function applyPoseToRig(pose, dt, elapsed) {
+      if (!pose || !avatarRoot) return;
+      const alpha = firstPosePending ? 1.0 : Math.min(1.0, Math.max(0.34, dt * 22.0));
+      firstPosePending = false;
+
+      // First drive the full living body (hips, grounded legs, breathing spine)
+      applyFullBodyLife(pose, dt, elapsed);
+
+      // Inter-hand collision separation for bimanual signs (e.g. Gracias, ¿Cómo estás?, Familia):
+      // prevents left & right palms from passing through each other while preserving natural touch.
+      let lwAdj = pose.lw;
+      let rwAdj = pose.rw;
+      if (lwAdj && rwAdj && lwAdj.length >= 3 && rwAdj.length >= 3 && lwAdj[1] < 0.62 && rwAdj[1] < 0.62) {
+        const pL = toAvatarWorldPos(mirrorMode ? rwAdj : lwAdj, mirrorMode);
+        const pR = toAvatarWorldPos(mirrorMode ? lwAdj : rwAdj, mirrorMode);
+        const sep = pL.distanceTo(pR);
+        const minHandSep = 0.072; // 7.2 cm natural palm-to-palm clearance
+        if (sep < minHandSep && sep > 1e-4) {
+          const push = (minHandSep - sep) * 0.5 / Math.max(avatarShoulderWidth, 0.22);
+          const dx = (lwAdj[0] - rwAdj[0]) / (sep / avatarShoulderWidth + 1e-4);
+          const dy = (lwAdj[1] - rwAdj[1]) / (sep / avatarShoulderWidth + 1e-4);
+          const dz = (lwAdj[2] - rwAdj[2]) / (sep / avatarShoulderWidth + 1e-4);
+          lwAdj = [lwAdj[0] + dx * push, lwAdj[1] + dy * push, lwAdj[2] + dz * push];
+          rwAdj = [rwAdj[0] - dx * push, rwAdj[1] - dy * push, rwAdj[2] - dz * push];
+        }
+      }
+
+      if (mirrorMode) {
+        applyArm('Left', pose.rs, pose.re, rwAdj, pose.rhand, true, alpha);
+        applyArm('Right', pose.ls, pose.le, lwAdj, pose.lhand, true, alpha);
+      } else {
+        applyArm('Left', pose.ls, pose.le, lwAdj, pose.lhand, false, alpha);
+        applyArm('Right', pose.rs, pose.re, rwAdj, pose.rhand, false, alpha);
+      }
+
+      const brow = pose.br ?? 0.0;
+      const smile = pose.sm ?? 0.18;
+      const mouth = pose.mo ?? 0.06;
+
+      // Natural head follow-through + subtle empathetic tilt/nod so she feels truly present
+      const naturalTilt = brow < -0.3 ? 0.075 : (smile > 0.45 ? -0.035 : Math.sin(elapsed * 0.65) * 0.025);
+      const naturalNod = brow < -0.3 ? -0.04 : Math.sin(elapsed * 1.15) * 0.016;
+      const hp = (pose.hp || 0) * 0.72 + naturalNod;
+      const hy = ((mirrorMode ? -(pose.hy || 0) : (pose.hy || 0))) * 0.80 - smoothTorsoYaw * 0.45;
+      const hr = ((mirrorMode ? -(pose.hr || 0) : (pose.hr || 0))) * 0.60 + naturalTilt;
+
+      if (bones['Neck'] && restQuat['Neck']) {
+        _qDelta.setFromEuler(_euler.set(hp * 0.35, hy * 0.35, hr * 0.35, 'YXZ'));
+        _qLocal.copy(restQuat['Neck']).multiply(_qDelta);
+        bones['Neck'].quaternion.slerp(_qLocal, alpha * 0.65);
+      }
+      if (bones['Head'] && restQuat['Head']) {
+        _qDelta.setFromEuler(_euler.set(hp * 0.65, hy * 0.65, hr * 0.65, 'YXZ'));
+        _qLocal.copy(restQuat['Head']).multiply(_qDelta);
+        bones['Head'].quaternion.slerp(_qLocal, alpha * 0.65);
+      }
+
+      // Subtle living eye contact micro-saccades
+      const eyeYaw = Math.sin(elapsed * 0.9) * 0.025 - hy * 0.25;
+      const eyePitch = Math.sin(elapsed * 0.6) * 0.015;
+      for (const eyeName of ['LeftEye', 'RightEye']) {
+        if (bones[eyeName] && restQuat[eyeName]) {
+          _qDelta.setFromEuler(_euler.set(eyePitch, eyeYaw, 0, 'YXZ'));
+          _qLocal.copy(restQuat[eyeName]).multiply(_qDelta);
+          bones[eyeName].quaternion.slerp(_qLocal, alpha * 0.4);
+        }
+      }
+
+      setMorph('mouthSmile', Math.max(0, smile));
+      setMorph('mouthFrownLeft', Math.max(0, -smile));
+      setMorph('mouthFrownRight', Math.max(0, -smile));
+      setMorph('browDownLeft', Math.max(0, -brow));
+      setMorph('browDownRight', Math.max(0, -brow));
+      setMorph('browInnerUp', Math.max(0, brow));
+      setMorph('browOuterUpLeft', Math.max(0, brow * 0.85));
+      setMorph('browOuterUpRight', Math.max(0, brow * 0.85));
+      setMorph('mouthOpen', Math.max(0, mouth));
+    }
+
+    const clock = new THREE.Clock();
+    let blinkTimer = 0;
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.05);
+      elapsedTime += dt;
+      updateCamera();
+
+      if (avatarRoot) {
+        if (latestPose) {
+          applyPoseToRig(latestPose, dt, elapsedTime);
+        } else {
+          applyFullBodyLife(null, dt, elapsedTime);
+        }
+        blinkTimer += dt;
+        // Natural non-robotic double-period blink rhythm
+        const cycle = blinkTimer % 4.3;
+        const blinkVal = (cycle > 4.15)
+          ? Math.sin(((cycle - 4.15) / 0.15) * Math.PI)
+          : 0.0;
+        setMorph('eyeBlinkLeft', blinkVal);
+        setMorph('eyeBlinkRight', blinkVal);
+      }
+
+      renderer.render(scene, camera);
+    }
+    animate();
+
+    window.SigniaAvatar = {
+      setPose(poseObj) {
+        latestPose = poseObj;
+      },
+      setOrbit(yaw, pitch) {
+        targetYaw = yaw;
+        targetPitch = pitch;
+      },
+      setFraming(mode) {
+        framingMode = mode === 'upper' ? 'upper' : 'full';
+        targetRadius = framingMode === 'upper' ? 1.52 : 3.25;
+      },
+      setMirror(isMirror) {
+        mirrorMode = !!isMirror;
+      },
+      setTheme(isDark) {
+        document.body.classList.toggle('dark', !!isDark);
+      },
+    };
+  </script>
+</body>
+</html>

@@ -22,3 +22,7 @@ flutter:
   assets:
     - assets/ml/model.tflite
     - assets/ml/labels.json
+    - assets/ml/lsc_reference_clips.json
+    - assets/avatar/
+    - assets/avatar/addons/loaders/
+    - assets/avatar/addons/utils/

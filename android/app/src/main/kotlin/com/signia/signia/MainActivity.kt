@@ -24,6 +24,7 @@ class MainActivity : FlutterActivity() {
         private const val CHANNEL_TTS = "com.signia/tts"
         private const val CHANNEL_STT = "com.signia/stt"
         private const val VIEW_CAMERA_PREVIEW = "com.signia/camera_preview"
+        private const val VIEW_AVATAR_3D = "com.signia/avatar_3d_view"
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -47,6 +48,10 @@ class MainActivity : FlutterActivity() {
         flutterEngine.platformViewsController.registry.registerViewFactory(
             VIEW_CAMERA_PREVIEW,
             cameraController.createPreviewViewFactory()
+        )
+        flutterEngine.platformViewsController.registry.registerViewFactory(
+            VIEW_AVATAR_3D,
+            AvatarWebViewFactory(flutterEngine.dartExecutor.binaryMessenger)
         )
 
         EventChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL_HOLISTIC_STREAM)

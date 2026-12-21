@@ -105,27 +105,51 @@ class AvatarPose3D {
     final ts = relativeTimestampMs ?? frame.timestampMs;
     if (!frame.hasPose) return AvatarPose3D.neutral(timestampMs: ts);
     final aspect = frame.aspectRatio;
-    Landmark3D iso(Landmark3D p) => Landmark3D(p.x * aspect, p.y, p.z * aspect);
+    // Match official LSC reference clip scaling: Pose Z uses ~0.42 depth gain
+    Landmark3D iso(Landmark3D p) => Landmark3D(p.x * aspect, p.y, p.z * 0.42);
 
     final lSh = iso(frame.pose[11]);
     final rSh = iso(frame.pose[12]);
     final mid = (lSh + rSh) * 0.5;
     final dx = lSh.x - rSh.x;
     final dy = lSh.y - rSh.y;
-    final dz = lSh.z - rSh.z;
-    final sw = math.max(math.sqrt(dx * dx + dy * dy + dz * dz), 0.05);
+    final sw = math.max(math.sqrt(dx * dx + dy * dy), 0.05);
+    // Ensure +X is always anatomical left even on mirrored front selfie cameras
+    final xFlip = dx < 0 ? -1.0 : 1.0;
 
-    Landmark3D norm(Landmark3D p) => (iso(p) - mid) / sw;
+    Landmark3D norm(Landmark3D p) {
+      final v = (iso(p) - mid) / sw;
+      return Landmark3D(v.x * xFlip, v.y, v.z);
+    }
+
+    // MediaPipe HandLandmarker Z is wrist-relative (hand[0].z ≈ 0.0):
+    // anchor all 21 hand landmarks to the real 3D body wrist Z so live imitation
+    // places hands cleanly in front of the avatar's body instead of behind her back!
+    List<Landmark3D> normHandAnchored(
+      List<Landmark3D> rawHand,
+      Landmark3D anchorWrist,
+    ) {
+      final wRawZ = rawHand[0].z;
+      return rawHand.map((hp) {
+        final vx = ((hp.x * aspect) - mid.x) / sw * xFlip;
+        final vy = (hp.y - mid.y) / sw;
+        final vz = anchorWrist.z + ((hp.z - wRawZ) * aspect / sw) * 0.65;
+        return Landmark3D(vx, vy, vz);
+      }).toList(growable: false);
+    }
 
     final lHipRaw = frame.pose[23];
     final rHipRaw = frame.pose[24];
     final hipsVisible = lHipRaw.visibility > 0.35 && rHipRaw.visibility > 0.35;
 
+    final poseLw = norm(frame.pose[15]);
+    final poseRw = norm(frame.pose[16]);
+
     final leftHand = frame.hasLeftHand
-        ? frame.leftHand.map(norm).toList(growable: false)
+        ? normHandAnchored(frame.leftHand, poseLw)
         : const <Landmark3D>[];
     final rightHand = frame.hasRightHand
-        ? frame.rightHand.map(norm).toList(growable: false)
+        ? normHandAnchored(frame.rightHand, poseRw)
         : const <Landmark3D>[];
 
     double pitch = 0.0;
@@ -426,31 +450,56 @@ class AvatarPose3D {
     );
   }
 
-  /// Generates a realistic 21-point procedural 3D hand around [wrist].
+  /// Generates a realistic 21-point procedural 3D hand around [wrist] with
+  /// full 3D palm orientation (`palmYawRad`, `palmPitchRad`, `palmRollRad`).
   static List<Landmark3D> buildProceduralHand(
     Landmark3D wrist, {
     required bool isLeft,
     double curl = 0.15,
     double spread = 0.35,
     bool indexOnly = false,
+    double palmYawRad = 0.0,
+    double palmPitchRad = 0.0,
+    double palmRollRad = 0.0,
   }) {
     final pts = List<Landmark3D>.filled(21, wrist);
     final signX = isLeft ? 1.0 : -1.0;
     const offsets = [-0.42, -0.20, 0.0, 0.20, 0.38];
     const lengths = [0.24, 0.34, 0.37, 0.34, 0.27];
 
+    final cy = math.cos(palmYawRad), sy = math.sin(palmYawRad);
+    final cp = math.cos(palmPitchRad), sp = math.sin(palmPitchRad);
+    final cr = math.cos(palmRollRad), sr = math.sin(palmRollRad);
+
+    Landmark3D rotLocal(double lx, double ly, double lz) {
+      // Roll (Z) -> Pitch (X) -> Yaw (Y)
+      final x1 = lx * cr - ly * sr;
+      final y1 = lx * sr + ly * cr;
+      final y2 = y1 * cp - lz * sp;
+      final z2 = y1 * sp + lz * cp;
+      final x3 = x1 * cy + z2 * sy;
+      final z3 = -x1 * sy + z2 * cy;
+      return Landmark3D(wrist.x + x3, wrist.y + y2, wrist.z + z3);
+    }
+
     for (int f = 0; f < 5; f++) {
-      final fCurl = indexOnly ? (f == 1 ? 0.05 : 0.92) : curl;
+      final fCurl = indexOnly ? (f == 1 ? 0.04 : 0.94) : curl;
       final baseX = signX * offsets[f] * 0.24 * (0.75 + 0.55 * spread);
       final fLen = lengths[f];
       for (int j = 0; j < 4; j++) {
         final idx = 1 + f * 4 + j;
         final frac = (j + 1) / 4.0;
-        final bend = fCurl * math.pow(frac, 1.35);
-        pts[idx] = Landmark3D(
-          wrist.x + baseX * (1.0 + 0.25 * spread * frac),
-          wrist.y - fLen * frac * (1.0 - 0.72 * bend),
-          wrist.z - fLen * 0.45 * bend,
+        final extension = 1.0 - fCurl;
+        final reachY = j == 0
+            ? fLen * 0.34
+            : fLen * (0.34 + 0.66 * (j / 3.0) * (extension - 0.55 * fCurl));
+        final curlZ =
+            j == 0 ? 0.0 : -fLen * 0.32 * fCurl * math.sin(frac * math.pi);
+        final thumbTuckX = (f == 0 && j > 0) ? -baseX * 0.85 * fCurl : 0.0;
+        pts[idx] = rotLocal(
+          baseX * (1.0 + 0.25 * spread * frac) + thumbTuckX,
+          -math.max(0.04, reachY),
+          curlZ,
         );
       }
     }
@@ -782,12 +831,16 @@ class AvatarClip3D {
       final circleX = math.cos(ease * 2.0 * math.pi);
       final circleY = math.sin(ease * 2.0 * math.pi);
 
-      var lWrist = const Landmark3D(0.52, 1.02, -0.18);
-      var rWrist = const Landmark3D(-0.52, 1.02, -0.18);
+      var lWrist = const Landmark3D(0.64, 1.06, -0.06);
+      var rWrist = const Landmark3D(-0.64, 1.06, -0.06);
       var lCurl = 0.25;
       var rCurl = 0.25;
       var rIndexOnly = false;
       var lIndexOnly = false;
+      var rPalmYaw = 0.0;
+      var rPalmPitch = 0.0;
+      var lPalmYaw = 0.0;
+      var lPalmPitch = 0.0;
       var brow = 0.0;
       var smile = 0.2;
       var headPitch = 0.0;
@@ -799,8 +852,11 @@ class AvatarClip3D {
         smile = 0.7;
         brow = 0.35;
       } else if (lower == 'gracias' || lower == 'bien') {
-        rWrist = Landmark3D(-0.04, -0.34 + 0.52 * ease, -0.25 - 0.48 * ease);
-        rCurl = 0.05;
+        // Fingertips start right at the chin (wrist just below chin), gliding forward/downward
+        rWrist = Landmark3D(-0.04, -0.08 + 0.36 * ease, -0.28 - 0.40 * ease);
+        rCurl = 0.04;
+        rPalmYaw = math.pi * (1.0 - 0.15 * ease);
+        rPalmPitch = -0.35 - 0.55 * ease;
         smile = 0.65;
         headPitch = 0.14 * s;
       } else if (lower == 'por favor' ||
@@ -809,11 +865,13 @@ class AvatarClip3D {
           lower == 'contento') {
         rWrist = Landmark3D(-0.04 + 0.18 * circleX, 0.36 + 0.15 * circleY, -0.26);
         rCurl = 0.08;
+        rPalmYaw = math.pi;
         smile = 0.8;
         brow = 0.25;
       } else if (lower == 'hambre') {
         rWrist = Landmark3D(-0.04, 0.24 + 0.72 * ease, -0.28);
         rCurl = 0.55;
+        rPalmYaw = math.pi;
         brow = -0.35;
         smile = -0.15;
       } else if (lower == 'buenos días' ||
@@ -839,23 +897,34 @@ class AvatarClip3D {
         lWrist = Landmark3D(0.06, 0.58 + lift, -0.38);
         rWrist = Landmark3D(-0.04, 0.44 + lift, -0.40);
         lCurl = 0.10;
+        lPalmPitch = -1.15;
         rCurl = 0.88;
         brow = 0.45;
       } else if (lower == 'yo') {
-        rWrist = Landmark3D(-0.05, 0.36, -0.22 - 0.10 * (1 - s));
+        // Right index points directly inward toward center of chest (sternum)
+        rWrist = Landmark3D(-0.14, 0.24, -0.44 - 0.06 * (1 - s));
         rIndexOnly = true;
+        rPalmYaw = math.pi * 0.85;
+        rPalmPitch = 0.72;
       } else if (lower == 'tú') {
         rWrist = Landmark3D(-0.14, 0.26, -0.32 - 0.36 * s);
         rIndexOnly = true;
+        rPalmPitch = -1.25;
       } else if (lower == 'ustedes') {
         rWrist = Landmark3D(-0.42 + 0.84 * ease, 0.28, -0.56);
         rIndexOnly = true;
+        rPalmPitch = -1.25;
         headYaw = -0.20 + 0.40 * ease;
       } else if (lower.startsWith('¿')) {
-        lWrist = Landmark3D(0.26 + 0.16 * s, 0.34, -0.42);
-        rWrist = Landmark3D(-0.26 - 0.16 * s, 0.34, -0.42);
-        lCurl = 0.20;
-        rCurl = 0.20;
+        // Open palms rotated upward/outward with furrowed question RNM brows
+        lWrist = Landmark3D(0.32 + 0.12 * s, 0.36, -0.44);
+        rWrist = Landmark3D(-0.32 - 0.12 * s, 0.36, -0.44);
+        lCurl = 0.14;
+        rCurl = 0.14;
+        lPalmPitch = -1.05;
+        rPalmPitch = -1.05;
+        lPalmYaw = 0.35;
+        rPalmYaw = -0.35;
         brow = -0.65;
         smile = -0.05;
         headPitch = 0.10 * s;
@@ -918,12 +987,16 @@ class AvatarClip3D {
             isLeft: true,
             curl: lCurl,
             indexOnly: lIndexOnly,
+            palmYawRad: lPalmYaw,
+            palmPitchRad: lPalmPitch,
           ),
           rightHand: AvatarPose3D.buildProceduralHand(
             rWrist,
             isLeft: false,
             curl: rCurl,
             indexOnly: rIndexOnly,
+            palmYawRad: rPalmYaw,
+            palmPitchRad: rPalmPitch,
           ),
           headPitch: headPitch,
           headYaw: headYaw,
