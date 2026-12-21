@@ -94,10 +94,11 @@ class SignTfliteInterpreter(private val context: Context) {
     }
 
     private fun loadMappedAsset(assetPath: String): MappedByteBuffer {
-        val afd = context.assets.openFd(assetPath)
-        FileInputStream(afd.fileDescriptor).use { inputStream ->
-            val channel = inputStream.channel
-            return channel.map(FileChannel.MapMode.READ_ONLY, afd.startOffset, afd.declaredLength)
+        context.assets.openFd(assetPath).use { afd ->
+            FileInputStream(afd.fileDescriptor).use { inputStream ->
+                val channel = inputStream.channel
+                return channel.map(FileChannel.MapMode.READ_ONLY, afd.startOffset, afd.declaredLength)
+            }
         }
     }
 

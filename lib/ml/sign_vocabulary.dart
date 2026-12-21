@@ -2,6 +2,8 @@ import 'dart:convert';
 
 import 'package:flutter/services.dart';
 
+import 'sign_guides_catalog.dart';
+
 class SignLabelEntry {
   final int index;
   final String name;
@@ -25,12 +27,16 @@ class SignGuideInfo {
   final String category;
   final String description;
   final String nonManualCue;
+  final String tip;
+  final int difficulty;
 
   const SignGuideInfo({
     required this.name,
     required this.category,
     required this.description,
     required this.nonManualCue,
+    this.tip = '',
+    this.difficulty = 1,
   });
 }
 
@@ -106,74 +112,9 @@ class SignVocabulary {
     ],
   );
 
-  /// Built-in LSC execution guides for initial vocabulary (extensible to LSC50).
-  static const Map<String, SignGuideInfo> guides = {
-    'Buenos días': SignGuideInfo(
-      name: 'Buenos días',
-      category: 'Saludos',
-      description:
-          'Lleva la mano dominante abierta desde el mentón hacia adelante y luego eleva el antebrazo describiendo un arco suave frente al torso.',
-      nonManualCue: 'Expresión facial amable con ligera elevación de cejas.',
-    ),
-    'Hambre': SignGuideInfo(
-      name: 'Hambre',
-      category: 'Necesidades',
-      description:
-          'Con la mano dominante en forma de «C», deslízala verticalmente hacia abajo desde el centro del pecho hasta el estómago.',
-      nonManualCue: 'Ligero fruncido de cejas y boca entreabierta expresiva.',
-    ),
-    'Gracias': SignGuideInfo(
-      name: 'Gracias',
-      category: 'Cortesía',
-      description:
-          'Toca suavemente el mentón con las yemas de la mano dominante extendida y llévala hacia adelante y abajo.',
-      nonManualCue: 'Asentimiento leve de cabeza y sonrisa suave.',
-    ),
-    'Por favor': SignGuideInfo(
-      name: 'Por favor',
-      category: 'Cortesía',
-      description:
-          'Coloca la palma dominante abierta sobre el pecho y realiza un movimiento circular suave.',
-      nonManualCue: 'Expresión cordial con cejas ligeramente elevadas.',
-    ),
-    'Ayuda': SignGuideInfo(
-      name: 'Ayuda',
-      category: 'Emergencia / Apoyo',
-      description:
-          'Apoya el puño cerrado de la mano dominante (pulgar arriba) sobre la palma abierta de la otra mano y eleva ambas juntas.',
-      nonManualCue: 'Mirada atenta y cejas elevadas indicando solicitud.',
-    ),
-    'Café': SignGuideInfo(
-      name: 'Café',
-      category: 'Cafetería / Alimentos',
-      description:
-          'Coloca ambos puños cerrados uno sobre el otro frente al pecho y gira el superior en movimiento circular suave (como moler café).',
-      nonManualCue: 'Expresión natural y cordial.',
-    ),
-    'Aromática': SignGuideInfo(
-      name: 'Aromática',
-      category: 'Cafetería / Alimentos',
-      description:
-          'Realiza el gesto de sostener una taza pequeña o bolsa de infusión llevando los dedos suavemente hacia los labios.',
-      nonManualCue: 'Expresión amable y relajada.',
-    ),
-    '¿Qué necesitas?': SignGuideInfo(
-      name: '¿Qué necesitas?',
-      category: 'Atención / Diálogo',
-      description:
-          'Combina el gesto interrogativo con la mano dominante inclinada hacia adelante indicando ofrecimiento de ayuda.',
-      nonManualCue: 'Cejas ligeramente fruncidas o elevadas en tono de pregunta.',
-    ),
-  };
+  /// Complete built-in LSC execution guides for all 53 vocabulary signs.
+  static Map<String, SignGuideInfo> get guides => SignGuidesCatalog.guides;
 
-  static SignGuideInfo guideFor(String label) {
-    return guides[label] ??
-        SignGuideInfo(
-          name: label,
-          category: 'Vocabulario LSC',
-          description:
-              'Ejecuta la seña «$label» frente al pecho manteniendo rostro, hombros y manos visibles dentro del encuadre.',
-          nonManualCue: 'Acompaña con la expresión facial natural de la seña.',
-        );
-  }
+  static SignGuideInfo guideFor(String label) =>
+      SignGuidesCatalog.guideFor(label);
 }

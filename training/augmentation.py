@@ -174,6 +174,10 @@ def augment_sequence(
         out[:, :3] = xyz
         return out
 
+    # Simulate vertical smartphone framing (360x480 portrait + hips out of frame)
+    # on 40% of augmented clips so the TFLite model generalizes natively to mobile phones.
+    simulate_mobile_portrait = rng.random() < 0.40
+
     augmented: List[RawHolisticFrame] = []
     for t_idx, f in enumerate(seq):
         u_t = t_idx / max(len(seq) - 1, 1)
@@ -183,6 +187,10 @@ def augment_sequence(
         drop_r = (burst_start_r <= t_idx < burst_start_r + burst_len_r) or (rng.random() < 0.04)
 
         pose = _transform_pts(f.pose)
+        if simulate_mobile_portrait and pose is not None and len(pose) >= 25:
+            # Hide hips (visibility -> 0.0) to match torso-up smartphone framing
+            pose[23, 3] = 0.0
+            pose[24, 3] = 0.0
         face = None if rng.random() < 0.05 else _transform_pts(f.face)
         lh = None if drop_l else _transform_pts(f.left_hand, extra_drift=drift, local_jitter=0.002)
         rh = None if drop_r else _transform_pts(f.right_hand, extra_drift=drift, local_jitter=0.002)
@@ -190,8 +198,8 @@ def augment_sequence(
         augmented.append(
             RawHolisticFrame(
                 timestamp_ms=f.timestamp_ms,
-                width=f.width,
-                height=f.height,
+                width=360 if simulate_mobile_portrait else f.width,
+                height=480 if simulate_mobile_portrait else f.height,
                 pose=pose,
                 face=face,
                 left_hand=lh,

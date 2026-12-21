@@ -36,21 +36,32 @@ android {
         }
     }
 
+    val releaseKeystoreFile = file(System.getenv("SIGNIA_KEYSTORE_PATH") ?: "signia-release.jks")
+    val hasReleaseKeystore = releaseKeystoreFile.exists() &&
+        !System.getenv("SIGNIA_STORE_PASS").isNullOrBlank() &&
+        !System.getenv("SIGNIA_KEY_PASS").isNullOrBlank()
+
     signingConfigs {
-        create("release") {
-            storeFile = file("signia-release.jks")
-            storePassword = System.getenv("SIGNIA_STORE_PASS") ?: "signia2026"
-            keyAlias = "signia"
-            keyPassword = System.getenv("SIGNIA_KEY_PASS") ?: "signia2026"
-            enableV1Signing = true
-            enableV2Signing = true
-            enableV3Signing = true
+        if (hasReleaseKeystore) {
+            create("release") {
+                storeFile = releaseKeystoreFile
+                storePassword = System.getenv("SIGNIA_STORE_PASS")
+                keyAlias = System.getenv("SIGNIA_KEY_ALIAS") ?: "signia"
+                keyPassword = System.getenv("SIGNIA_KEY_PASS")
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
         }
     }
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             isMinifyEnabled = false
             isShrinkResources = false
         }

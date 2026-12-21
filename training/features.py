@@ -492,7 +492,11 @@ class HolisticFeatureExtractor:
             eyes_mid = (0.5 * (pose_iso[2, :3] + pose_iso[5, :3]) - shoulder_mid) / shoulder_width
             l_sh = (pose_iso[11, :3] - shoulder_mid) / shoulder_width
             r_sh = (pose_iso[12, :3] - shoulder_mid) / shoulder_width
-            hips_mid = (0.5 * (pose_iso[23, :3] + pose_iso[24, :3]) - shoulder_mid) / shoulder_width
+            hips_visible = pose_iso[23, 3] > 0.35 and pose_iso[24, 3] > 0.35
+            if hips_visible:
+                hips_mid = (0.5 * (pose_iso[23, :3] + pose_iso[24, :3]) - shoulder_mid) / shoulder_width
+            else:
+                hips_mid = np.array([0.0, 1.35, 0.0], dtype=np.float64)
             anchors[0] = np.array([nose[0], nose[1] - 0.25, nose[2]])
             anchors[1] = eyes_mid
             anchors[2] = nose

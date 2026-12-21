@@ -573,8 +573,12 @@ class HolisticFeatureExtractor {
           ((poseIso[2] + poseIso[5]) * 0.5 - shoulderMid) / shoulderWidth;
       final lSh = (poseIso[11] - shoulderMid) / shoulderWidth;
       final rSh = (poseIso[12] - shoulderMid) / shoulderWidth;
-      final hipsMid =
-          ((poseIso[23] + poseIso[24]) * 0.5 - shoulderMid) / shoulderWidth;
+      final lHip = poseIso[23];
+      final rHip = poseIso[24];
+      final hipsVisible = lHip.visibility > 0.35 && rHip.visibility > 0.35;
+      final hipsMid = hipsVisible
+          ? ((lHip + rHip) * 0.5 - shoulderMid) / shoulderWidth
+          : const Landmark3D(0.0, 1.35, 0.0);
       final chest = hipsMid * 0.35;
       final stomach = hipsMid * 0.72;
 

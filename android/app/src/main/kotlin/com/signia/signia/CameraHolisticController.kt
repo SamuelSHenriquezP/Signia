@@ -52,7 +52,7 @@ class CameraHolisticController(
     companion object {
         private const val TAG = "SigniaHolistic"
         private const val MODEL_ASSET = "holistic_landmarker.task"
-        private const val MIN_FRAME_INTERVAL_MS = 60L // ~16 FPS cap for thermal & memory stability
+        private const val MIN_FRAME_INTERVAL_MS = 30L // ~33 FPS cap for millisecond-accurate natural motion capture
 
         // Exact 52-point semantic RNM Face Mesh subset (shared with Dart and Python).
         val FACE_SUBSET_INDICES = intArrayOf(
@@ -122,6 +122,17 @@ class CameraHolisticController(
                     override fun dispose() {
                         if (previewView === pv) {
                             previewView = null
+                            if (isCameraStarted && !isReleased.get()) {
+                                mainHandler.post {
+                                    if (previewView == null && isCameraStarted && !isReleased.get()) {
+                                        try {
+                                            cameraProvider?.let { bindUseCases(it) }
+                                        } catch (e: Exception) {
+                                            Log.w(TAG, "Rebind after preview dispose skipped: ${e.message}")
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -203,11 +214,11 @@ class CameraHolisticController(
                 val options = HolisticLandmarker.HolisticLandmarkerOptions.builder()
                     .setBaseOptions(baseOptions)
                     .setRunningMode(RunningMode.LIVE_STREAM)
-                    .setMinFaceDetectionConfidence(0.5f)
-                    .setMinFacePresenceConfidence(0.5f)
-                    .setMinPoseDetectionConfidence(0.5f)
-                    .setMinPosePresenceConfidence(0.5f)
-                    .setMinHandLandmarksConfidence(0.5f)
+                    .setMinFaceDetectionConfidence(0.45f)
+                    .setMinFacePresenceConfidence(0.45f)
+                    .setMinPoseDetectionConfidence(0.45f)
+                    .setMinPosePresenceConfidence(0.45f)
+                    .setMinHandLandmarksConfidence(0.42f)
                     .setResultListener { result, inputImage ->
                         handleHolisticResult(result, inputImage)
                     }
@@ -244,9 +255,10 @@ class CameraHolisticController(
             preview.setSurfaceProvider(pv.surfaceProvider)
         }
 
-        // Compact 240x320 analysis resolution reduces YUV->Bitmap memory by 4x and boosts stability
+        // Balanced 360x480 analysis resolution improves MediaPipe hand landmark precision
+        // while keeping YUV->Bitmap memory low and frame latency smooth.
         val analysis = ImageAnalysis.Builder()
-            .setTargetResolution(Size(240, 320))
+            .setTargetResolution(Size(360, 480))
             .setTargetRotation(Surface.ROTATION_0)
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
@@ -307,8 +319,7 @@ class CameraHolisticController(
 
     private fun handleHolisticResult(result: HolisticLandmarkerResult, inputImage: MPImage) {
         isProcessing.set(false)
-        if (isReleased.get()) return
-        val sink = eventSink ?: return
+        if (isReleased.get() || eventSink == null) return
 
         try {
             val poseList = result.poseLandmarks()
@@ -331,7 +342,11 @@ class CameraHolisticController(
 
             mainHandler.post {
                 if (!isReleased.get()) {
-                    sink.success(payload)
+                    try {
+                        eventSink?.success(payload)
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "EventSink emit skipped: ${e.message}")
+                    }
                 }
             }
         } catch (e: Throwable) {

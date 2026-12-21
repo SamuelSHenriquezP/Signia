@@ -53,7 +53,7 @@ class SignDecisionEngine {
   final int sameSignRepeatCooldownMs;
 
   List<double>? _emaProbs;
-  Set<String>? _activeLabels;
+  Set<String>? _activeLabelsLower;
   int? _lastEmittedIndex;
   int _lastEmitTimestampMs = -100000;
   bool _sawNeutralDipSinceLastEmit = true;
@@ -67,7 +67,10 @@ class SignDecisionEngine {
   });
 
   void setActiveLabels(Set<String>? labels) {
-    _activeLabels = labels;
+    _activeLabelsLower = labels
+        ?.map((e) => e.trim().toLowerCase())
+        .where((e) => e.isNotEmpty)
+        .toSet();
     _emaProbs = null;
   }
 
@@ -183,14 +186,15 @@ class SignDecisionEngine {
   }
 
   List<double> _applyContextMask(List<double> raw) {
-    final active = _activeLabels;
+    final active = _activeLabelsLower;
     if (active == null || active.isEmpty) return raw;
 
     final out = List<double>.filled(raw.length, 0.0);
     double sum = 0.0;
     for (int i = 0; i < raw.length; i++) {
       final isNone = i == vocabulary.noneIndex;
-      if (isNone || active.contains(vocabulary.labelAt(i))) {
+      if (isNone ||
+          active.contains(vocabulary.labelAt(i).trim().toLowerCase())) {
         final v = math.max(0.0, raw[i]);
         out[i] = v;
         sum += v;

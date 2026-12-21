@@ -25,7 +25,7 @@ from typing import Dict, List, Tuple
 import numpy as np
 import tensorflow as tf
 from sklearn.metrics import classification_report, confusion_matrix
-from sklearn.model_selection import GroupShuffleSplit
+from sklearn.model_selection import GroupShuffleSplit, StratifiedShuffleSplit
 
 from augmentation import augment_sequence
 from dataset import (
@@ -34,6 +34,7 @@ from dataset import (
     load_jsonl_captures,
     load_lsc5_landmarks_dir,
     load_lsc50_landmarks_dir,
+    load_lsc54_landmarks_dir,
 )
 from features import FEATURE_DIM, SEQUENCE_LENGTH, extract_sequence_features
 from model import build_signia_model
@@ -70,6 +71,35 @@ def split_by_participant(
         [samples[i] for i in val_idx],
         [samples[i] for i in test_idx],
     )
+
+
+def split_stratified_calibration(
+    samples: List[SignSample], val_fraction: float = 0.10, seed: int = 42
+) -> Tuple[List[SignSample], List[SignSample]]:
+    """Holds out a small stratified calibration/early-stopping slice across all signers
+    when running `--final-all-signers`, keeping singleton user classes in training."""
+    by_label: Dict[str, List[int]] = {}
+    for idx, s in enumerate(samples):
+        by_label.setdefault(s.label, []).append(idx)
+
+    singleton_idx: List[int] = []
+    splittable_idx: List[int] = []
+    splittable_labels: List[str] = []
+    for lbl, idxs in by_label.items():
+        if len(idxs) < 2:
+            singleton_idx.extend(idxs)
+        else:
+            splittable_idx.extend(idxs)
+            splittable_labels.extend([lbl] * len(idxs))
+
+    if len(splittable_idx) < 10 or len(set(splittable_labels)) < 2:
+        return samples, samples
+
+    sss = StratifiedShuffleSplit(n_splits=1, test_size=val_fraction, random_state=seed)
+    tr_rel, cal_rel = next(sss.split(splittable_idx, splittable_labels))
+    train_indices = singleton_idx + [splittable_idx[i] for i in tr_rel]
+    cal_indices = [splittable_idx[i] for i in cal_rel]
+    return [samples[i] for i in train_indices], [samples[i] for i in cal_indices]
 
 
 def featurize_samples(
@@ -146,6 +176,35 @@ def export_tflite_fp16(model: tf.keras.Model, out_path: Path) -> int:
     return len(tflite_bytes)
 
 
+def compute_balanced_class_weights(y: np.ndarray, num_classes: int) -> Dict[int, float]:
+    """Computes bounded inverse-frequency class weights so low-support LSC50
+    classes (4 reps/signer) are not drowned out by high-volume classes."""
+    counts = np.bincount(y, minlength=num_classes).astype(np.float64)
+    total = float(len(y))
+    weights: Dict[int, float] = {}
+    for c in range(num_classes):
+        if counts[c] <= 0:
+            weights[c] = 1.0
+        else:
+            raw_w = total / (num_classes * counts[c])
+            weights[c] = round(float(np.clip(raw_w, 0.5, 3.0)), 4)
+    return weights
+
+
+def load_existing_thresholds(labels_path: Path) -> Dict[str, float]:
+    if not labels_path.exists():
+        return {}
+    try:
+        data = json.loads(labels_path.read_text(encoding="utf-8"))
+        return {
+            str(item["name"]): float(item["threshold"])
+            for item in data.get("labels", [])
+            if "name" in item and "threshold" in item
+        }
+    except Exception:
+        return {}
+
+
 def calibrate_thresholds(
     val_probs: np.ndarray, val_true: np.ndarray, num_classes: int
 ) -> List[float]:
@@ -163,15 +222,62 @@ def calibrate_thresholds(
     return thresholds
 
 
+def _warm_start_model(model: tf.keras.Model, checkpoint_path: Path) -> bool:
+    """Loads weights from a previous checkpoint for continuous incremental training.
+    Automatically transfers the full backbone even when new sign classes are added."""
+    if not checkpoint_path.exists():
+        print(f"Checkpoint not found at {checkpoint_path}, training from scratch.", flush=True)
+        return False
+    try:
+        model.load_weights(str(checkpoint_path))
+        print(f"Resumed exact weights from {checkpoint_path}", flush=True)
+        return True
+    except Exception:
+        try:
+            model.load_weights(str(checkpoint_path), skip_mismatch=True)
+            print(
+                f"Transferred backbone weights from {checkpoint_path} (expanded classifier head for new classes)",
+                flush=True,
+            )
+            return True
+        except Exception as exc:
+            print(f"Could not resume from {checkpoint_path} ({exc}); training from scratch.", flush=True)
+            return False
+
+
+def _save_checkpoint(model: tf.keras.Model, checkpoint_out: Path, labels: List[str]) -> None:
+    checkpoint_out.parent.mkdir(parents=True, exist_ok=True)
+    model.save_weights(str(checkpoint_out))
+    meta_path = checkpoint_out.with_suffix(".meta.json")
+    meta_path.write_text(
+        json.dumps({"num_classes": len(labels), "labels": labels}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    print(f"Saved reusable checkpoint -> {checkpoint_out}", flush=True)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train Signia LSC TFLite model")
+    parser = argparse.ArgumentParser(description="Train Signia LSC TFLite model (supports incremental fine-tuning)")
     parser.add_argument("--lsc50-dir", type=Path, default=None, help="Directory with LSC50 LANDMARKS")
     parser.add_argument("--lsc5-dir", type=Path, default=None, help="Directory with LSC5 Holistic .npy clips")
-    parser.add_argument("--jsonl-dir", type=Path, default=None, help="Directory with JSONL captures")
+    parser.add_argument("--lsc54-dir", type=Path, default=None, help="Directory with LSC-54 JSON landmark clips")
+    parser.add_argument("--jsonl-dir", type=Path, default=None, help="Directory with exported JSONL captures/variants")
     parser.add_argument("--synthetic", action="store_true", help="Include synthetic LSC bootstrap dataset")
     parser.add_argument("--epochs", type=int, default=55)
     parser.add_argument("--batch-size", type=int, default=48)
     parser.add_argument("--aug-copies", type=int, default=8)
+    parser.add_argument(
+        "--resume-checkpoint",
+        type=Path,
+        default=None,
+        help="Optional previous .weights.h5 checkpoint to continue training incrementally",
+    )
+    parser.add_argument(
+        "--checkpoint-out",
+        type=Path,
+        default=Path("training/checkpoints/signia_latest.weights.h5"),
+        help="Where to save reusable weights for future incremental training",
+    )
     parser.add_argument(
         "--final-all-signers",
         action="store_true",
@@ -190,6 +296,8 @@ def main() -> None:
         samples.extend(load_lsc50_landmarks_dir(args.lsc50_dir, seed=args.seed))
     if args.lsc5_dir and args.lsc5_dir.exists():
         samples.extend(load_lsc5_landmarks_dir(args.lsc5_dir, include_face=False, seed=args.seed))
+    if args.lsc54_dir and args.lsc54_dir.exists():
+        samples.extend(load_lsc54_landmarks_dir(args.lsc54_dir, include_face=False, seed=args.seed))
     if args.jsonl_dir and args.jsonl_dir.exists():
         jsonl_files = sorted(args.jsonl_dir.rglob("*.jsonl"))
         samples.extend(load_jsonl_captures(jsonl_files))
@@ -206,37 +314,67 @@ def main() -> None:
             f"{sorted({s.participant_id for s in samples})}",
             flush=True,
         )
-        x_train, y_train = featurize_samples(
-            samples, label_to_idx, augment_copies=args.aug_copies, seed=args.seed
+        train_all_s, cal_all_s = split_stratified_calibration(
+            samples, val_fraction=0.10, seed=args.seed
         )
-        print(f"Final dataset shape -> train: {x_train.shape}", flush=True)
+        x_train, y_train = featurize_samples(
+            train_all_s, label_to_idx, augment_copies=args.aug_copies, seed=args.seed
+        )
+        x_cal, y_cal = featurize_samples(
+            cal_all_s, label_to_idx, augment_copies=0, seed=args.seed + 17
+        )
+        print(
+            f"Final dataset shape -> train: {x_train.shape}, cal_holdout: {x_cal.shape}",
+            flush=True,
+        )
         y_train_oh = tf.keras.utils.to_categorical(y_train, num_classes=num_classes)
+        y_cal_oh = tf.keras.utils.to_categorical(y_cal, num_classes=num_classes)
 
         steps_per_epoch = max(1, math.ceil(len(x_train) / args.batch_size))
+        model = build_signia_model(num_classes=num_classes, seq_len=SEQUENCE_LENGTH, feature_dim=FEATURE_DIM)
+        resumed = _warm_start_model(model, args.resume_checkpoint) if args.resume_checkpoint else False
+        init_lr = 4e-4 if resumed else 1.2e-3
         lr_schedule = tf.keras.optimizers.schedules.CosineDecay(
-            initial_learning_rate=1.2e-3,
+            initial_learning_rate=init_lr,
             decay_steps=steps_per_epoch * args.epochs,
             alpha=0.05,
         )
-        model = build_signia_model(num_classes=num_classes, seq_len=SEQUENCE_LENGTH, feature_dim=FEATURE_DIM)
         model.compile(
             optimizer=tf.keras.optimizers.AdamW(learning_rate=lr_schedule, weight_decay=5e-4, clipnorm=1.0),
             loss=tf.keras.losses.CategoricalCrossentropy(label_smoothing=0.10),
             metrics=["accuracy"],
         )
+        callbacks = [
+            tf.keras.callbacks.EarlyStopping(
+                monitor="val_accuracy",
+                mode="max",
+                patience=14,
+                restore_best_weights=True,
+            ),
+        ]
+        class_weights = compute_balanced_class_weights(y_train, num_classes)
         model.fit(
             x_train,
             y_train_oh,
+            validation_data=(x_cal, y_cal_oh),
             epochs=args.epochs,
             batch_size=args.batch_size,
+            class_weight=class_weights,
+            callbacks=callbacks,
             verbose=2,
         )
+        cal_probs = model.predict(x_cal, verbose=0)
+        cal_thresholds = calibrate_thresholds(cal_probs, y_cal, num_classes)
+
+        _save_checkpoint(model, args.checkpoint_out, labels)
         size_bytes = export_tflite_fp16(model, args.out_model)
         size_mb = size_bytes / (1024.0 * 1024.0)
-        # Ensure labels.json matches the exact 54-class final model
+        # Preserve participant-disjoint calibrated thresholds for existing classes
+        # while assigning real data-calibrated thresholds to any newly added classes!
+        existing_thr = load_existing_thresholds(args.out_labels)
         args.out_labels.parent.mkdir(parents=True, exist_ok=True)
         labels_payload = {
-            "version": 4,
+            "version": 5,
             "sequence_length": SEQUENCE_LENGTH,
             "feature_dim": FEATURE_DIM,
             "none_index": 0,
@@ -247,7 +385,7 @@ def main() -> None:
                 {
                     "index": i,
                     "name": name,
-                    "threshold": 0.45 if i == 0 else 0.52,
+                    "threshold": existing_thr.get(name, cal_thresholds[i]),
                 }
                 for i, name in enumerate(labels)
             ],
@@ -277,13 +415,14 @@ def main() -> None:
     y_val_oh = tf.keras.utils.to_categorical(y_val, num_classes=num_classes)
 
     steps_per_epoch = max(1, math.ceil(len(x_train) / args.batch_size))
+    model = build_signia_model(num_classes=num_classes, seq_len=SEQUENCE_LENGTH, feature_dim=FEATURE_DIM)
+    resumed = _warm_start_model(model, args.resume_checkpoint) if args.resume_checkpoint else False
+    init_lr = 4e-4 if resumed else 1.2e-3
     lr_schedule = tf.keras.optimizers.schedules.CosineDecay(
-        initial_learning_rate=1.2e-3,
+        initial_learning_rate=init_lr,
         decay_steps=steps_per_epoch * args.epochs,
         alpha=0.05,
     )
-
-    model = build_signia_model(num_classes=num_classes, seq_len=SEQUENCE_LENGTH, feature_dim=FEATURE_DIM)
     model.compile(
         optimizer=tf.keras.optimizers.AdamW(learning_rate=lr_schedule, weight_decay=5e-4, clipnorm=1.0),
         loss=tf.keras.losses.CategoricalCrossentropy(label_smoothing=0.10),
@@ -299,12 +438,14 @@ def main() -> None:
         ),
     ]
 
+    class_weights = compute_balanced_class_weights(y_train, num_classes)
     model.fit(
         x_train,
         y_train_oh,
         validation_data=(x_val, y_val_oh),
         epochs=args.epochs,
         batch_size=args.batch_size,
+        class_weight=class_weights,
         callbacks=callbacks,
         verbose=2,
     )
@@ -335,13 +476,14 @@ def main() -> None:
         float(np.mean(test_preds[ninguna_mask] != 0)) if np.any(ninguna_mask) else 0.0
     )
 
+    _save_checkpoint(model, args.checkpoint_out, labels)
     size_bytes = export_tflite_fp16(model, args.out_model)
     size_mb = size_bytes / (1024.0 * 1024.0)
     print(f"Exported FP16 TFLite model to {args.out_model} ({size_mb:.2f} MB)", flush=True)
 
     args.out_labels.parent.mkdir(parents=True, exist_ok=True)
     labels_payload = {
-        "version": 4,
+        "version": 5,
         "sequence_length": SEQUENCE_LENGTH,
         "feature_dim": FEATURE_DIM,
         "none_index": 0,

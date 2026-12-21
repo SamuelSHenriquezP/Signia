@@ -6,11 +6,13 @@ import '../ml/sign_vocabulary.dart';
 class SignGuideSheet extends StatefulWidget {
   final SignVocabulary vocabulary;
   final ValueChanged<String>? onSpeakExample;
+  final ValueChanged<String>? onPracticeSign;
 
   const SignGuideSheet({
     super.key,
     required this.vocabulary,
     this.onSpeakExample,
+    this.onPracticeSign,
   });
 
   @override
@@ -127,6 +129,13 @@ class _SignGuideSheetState extends State<SignGuideSheet> {
                                 label: Text(info.category),
                                 visualDensity: VisualDensity.compact,
                               ),
+                              if (widget.onPracticeSign != null)
+                                IconButton(
+                                  tooltip: 'Practicar con cámara',
+                                  onPressed: () =>
+                                      widget.onPracticeSign!(info.name),
+                                  icon: const Icon(Icons.play_circle_outline_rounded),
+                                ),
                               if (widget.onSpeakExample != null)
                                 IconButton(
                                   tooltip: 'Escuchar pronunciación',
@@ -162,6 +171,29 @@ class _SignGuideSheetState extends State<SignGuideSheet> {
                               ),
                             ],
                           ),
+                          if (info.tip.isNotEmpty) ...[
+                            const SizedBox(height: 4),
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Icon(
+                                  Icons.lightbulb_outline_rounded,
+                                  size: 16,
+                                  color: scheme.tertiary,
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    'Tip: ${info.tip}',
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .bodySmall
+                                        ?.copyWith(color: scheme.tertiary),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
                         ],
                       ),
                     ),

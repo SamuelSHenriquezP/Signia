@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import math
+import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
@@ -440,8 +442,11 @@ def load_lsc5_landmarks_dir(
 
 
 def load_jsonl_captures(jsonl_paths: Sequence[Path]) -> List[SignSample]:
-    """Loads holistic sign recordings exported by Signia's in-app Capture Mode."""
+    """Loads holistic sign recordings exported by Signia's Capture Mode or 3D Avatar
+    Self-Learning, automatically deduplicating by `clip_id` so incremental exports
+    can be merged safely without duplicating samples."""
     samples: List[SignSample] = []
+    seen_ids: set[str] = set()
     for path in jsonl_paths:
         with path.open("r", encoding="utf-8") as fh:
             for line in fh:
@@ -449,7 +454,12 @@ def load_jsonl_captures(jsonl_paths: Sequence[Path]) -> List[SignSample]:
                 if not line:
                     continue
                 rec = json.loads(line)
-                label = str(rec["label"]).strip()
+                clip_id = str(rec.get("clip_id", "")).strip()
+                if clip_id:
+                    if clip_id in seen_ids:
+                        continue
+                    seen_ids.add(clip_id)
+                label = normalize_lsc_label(str(rec["label"]).strip())
                 participant_id = str(rec.get("participant_id", "unknown")).strip()
                 raw_frames = rec.get("frames", [])
                 frames: List[RawHolisticFrame] = []
@@ -479,6 +489,149 @@ def load_jsonl_captures(jsonl_paths: Sequence[Path]) -> List[SignSample]:
                             source=str(path.name),
                         )
                     )
+    return samples
+
+
+def _slug_lsc_key(text: str) -> str:
+    """Accent- and punctuation-insensitive lookup key for canonical LSC labels."""
+    nfd = unicodedata.normalize("NFD", text.strip().lower())
+    stripped = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    cleaned = re.sub(r"[¿?¡!.,;:\-_]+", " ", stripped)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+# Canonical label normalization map across LSC50, LSC5, LSC-54, and user JSONL exports
+LSC54_LABEL_ALIASES: Dict[str, str] = {
+    "ninguna": "NINGUNA",
+    **{_slug_lsc_key(v): v for v in LSC50_CLASS_MAPPING.values()},
+    **{_slug_lsc_key(v): v for v in LSC5_CLASS_MAPPING.values()},
+}
+
+
+def normalize_lsc_label(raw_label: str) -> str:
+    """Maps any raw folder/JSONL label (e.g. 'que_necesitas', 'como estas', 'cafe')
+    to its canonical accented LSC label ('¿Qué necesitas?', '¿Cómo estás?', 'Café')."""
+    cleaned = raw_label.replace("_", " ").strip()
+    if not cleaned:
+        return cleaned
+    key = _slug_lsc_key(cleaned)
+    if key in LSC54_LABEL_ALIASES:
+        return LSC54_LABEL_ALIASES[key]
+    return cleaned[0].upper() + cleaned[1:]
+
+
+def load_lsc54_landmarks_dir(
+    lsc54_dir: Path,
+    include_face: bool = False,
+    generate_real_negatives: bool = True,
+    seed: int = 42,
+) -> List[SignSample]:
+    """
+    Loads MediaPipe Holistic JSON files from the LSC-54 dataset
+    (Universidad de La Sabana, DOI 10.57760/sciencedb.25639, 22 signers, 54 signs).
+    Automatically aligns overlapping courtesy/question signs with LSC50/LSC5 canonical
+    labels and optionally synthesizes real signer NINGUNA background clips.
+    """
+    rng = np.random.default_rng(seed)
+    samples: List[SignSample] = []
+    for json_path in sorted(lsc54_dir.rglob("*.json")):
+        try:
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+
+        raw_label = str(data.get("sign") or data.get("label") or json_path.parent.name).strip()
+        if not raw_label:
+            continue
+        label = normalize_lsc_label(raw_label)
+
+        raw_pid = str(data.get("participant") or data.get("signer") or json_path.stem.split("_")[0]).strip()
+        pid = f"LSC54_{raw_pid}"
+
+        raw_frames = data.get("frames") if isinstance(data, dict) else None
+        if not isinstance(raw_frames, list) or len(raw_frames) < 4:
+            continue
+
+        frames: List[RawHolisticFrame] = []
+        for idx_t, rf in enumerate(raw_frames):
+            if not isinstance(rf, dict):
+                continue
+            pose_raw = rf.get("pose") or rf.get("pose_landmarks")
+            lh_raw = rf.get("left_hand") or rf.get("left_hand_landmarks")
+            rh_raw = rf.get("right_hand") or rf.get("right_hand_landmarks")
+            fc_raw = (rf.get("face") or rf.get("face_landmarks")) if include_face else None
+
+            pose_arr = None
+            if pose_raw and len(pose_raw) >= 33:
+                p_np = np.asarray(pose_raw[:33], dtype=np.float64)
+                if p_np.ndim == 2 and p_np.shape[1] >= 3:
+                    pose5 = np.ones((33, 5), dtype=np.float64)
+                    pose5[:, : min(5, p_np.shape[1])] = np.nan_to_num(p_np[:, : min(5, p_np.shape[1])], nan=0.0)
+                    pose_arr = None if float(np.max(np.abs(pose5[:, :3]))) < 1e-6 else pose5
+
+            lh_arr = _valid_hand_frame(np.asarray(lh_raw[:21], dtype=np.float64)[:, :3]) if (lh_raw and len(lh_raw) >= 21) else None
+            rh_arr = _valid_hand_frame(np.asarray(rh_raw[:21], dtype=np.float64)[:, :3]) if (rh_raw and len(rh_raw) >= 21) else None
+            fc_arr = None
+            if fc_raw is not None:
+                f_np = np.asarray(fc_raw, dtype=np.float64)
+                if f_np.ndim == 2 and len(f_np) >= 468:
+                    fc_arr = _valid_hand_frame(f_np[FACE_SUBSET_INDICES, :3])
+                elif f_np.ndim == 2 and len(f_np) >= 52:
+                    fc_arr = _valid_hand_frame(f_np[:52, :3])
+
+            frames.append(
+                RawHolisticFrame(
+                    timestamp_ms=int(rf.get("timestamp_ms", idx_t * 33)),
+                    width=int(rf.get("width", 1280)),
+                    height=int(rf.get("height", 720)),
+                    pose=pose_arr,
+                    face=fc_arr,
+                    left_hand=lh_arr,
+                    right_hand=rh_arr,
+                )
+            )
+
+        frames = _trim_dead_margins(frames)
+        if len(frames) >= 6:
+            samples.append(
+                SignSample(
+                    label=label,
+                    participant_id=pid,
+                    frames=frames,
+                    source=f"lsc54/{json_path.name}",
+                )
+            )
+
+    if generate_real_negatives and samples:
+        by_pid: Dict[str, List[SignSample]] = {}
+        for s in samples:
+            by_pid.setdefault(s.participant_id, []).append(s)
+        for pid, p_samples in by_pid.items():
+            chosen = rng.choice(len(p_samples), size=min(14, len(p_samples)), replace=False)
+            for k, s_idx in enumerate(chosen):
+                base = p_samples[int(s_idx)].frames
+                cut = max(5, int(len(base) * 0.22))
+                seg = base[:cut] if (k % 2 == 0) else base[-cut:]
+                neg_frames = [
+                    RawHolisticFrame(
+                        timestamp_ms=t * 33,
+                        width=f.width,
+                        height=f.height,
+                        pose=f.pose,
+                        face=f.face,
+                        left_hand=f.left_hand,
+                        right_hand=f.right_hand,
+                    )
+                    for t, f in enumerate(seg)
+                ]
+                samples.append(
+                    SignSample(
+                        label="NINGUNA",
+                        participant_id=pid,
+                        frames=neg_frames,
+                        source="lsc54_real_neg",
+                    )
+                )
     return samples
 
 

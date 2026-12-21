@@ -17,10 +17,12 @@ import java.util.concurrent.Executors
 class MainActivity : FlutterActivity() {
     companion object {
         private const val CAMERA_PERMISSION_REQUEST = 1001
+        private const val AUDIO_PERMISSION_REQUEST = 1002
         private const val CHANNEL_CAMERA = "com.signia/camera"
         private const val CHANNEL_HOLISTIC_STREAM = "com.signia/holistic_stream"
         private const val CHANNEL_TFLITE = "com.signia/tflite"
         private const val CHANNEL_TTS = "com.signia/tts"
+        private const val CHANNEL_STT = "com.signia/stt"
         private const val VIEW_CAMERA_PREVIEW = "com.signia/camera_preview"
     }
 
@@ -28,14 +30,17 @@ class MainActivity : FlutterActivity() {
     private val mlExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
     private lateinit var ttsHandler: NativeTtsHandler
+    private lateinit var sttHandler: NativeSttHandler
     private lateinit var tfliteInterpreter: SignTfliteInterpreter
     private lateinit var cameraController: CameraHolisticController
-    private var pendingPermissionResult: MethodChannel.Result? = null
+    private val pendingCameraPermissionResults = mutableListOf<MethodChannel.Result>()
+    private val pendingAudioPermissionResults = mutableListOf<MethodChannel.Result>()
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
         ttsHandler = NativeTtsHandler(this)
+        sttHandler = NativeSttHandler(this)
         tfliteInterpreter = SignTfliteInterpreter(this)
         cameraController = CameraHolisticController(this, this)
 
@@ -66,12 +71,15 @@ class MainActivity : FlutterActivity() {
                         if (granted) {
                             result.success(true)
                         } else {
-                            pendingPermissionResult = result
-                            ActivityCompat.requestPermissions(
-                                this,
-                                arrayOf(Manifest.permission.CAMERA),
-                                CAMERA_PERMISSION_REQUEST
-                            )
+                            val shouldRequest = pendingCameraPermissionResults.isEmpty()
+                            pendingCameraPermissionResults.add(result)
+                            if (shouldRequest) {
+                                ActivityCompat.requestPermissions(
+                                    this,
+                                    arrayOf(Manifest.permission.CAMERA),
+                                    CAMERA_PERMISSION_REQUEST
+                                )
+                            }
                         }
                     }
 
@@ -200,6 +208,56 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL_STT)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "hasAudioPermission" -> {
+                        val granted = ContextCompat.checkSelfPermission(
+                            this,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        result.success(granted)
+                    }
+
+                    "requestAudioPermission" -> {
+                        val granted = ContextCompat.checkSelfPermission(
+                            this,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (granted) {
+                            result.success(true)
+                        } else {
+                            val shouldRequest = pendingAudioPermissionResults.isEmpty()
+                            pendingAudioPermissionResults.add(result)
+                            if (shouldRequest) {
+                                ActivityCompat.requestPermissions(
+                                    this,
+                                    arrayOf(Manifest.permission.RECORD_AUDIO),
+                                    AUDIO_PERMISSION_REQUEST
+                                )
+                            }
+                        }
+                    }
+
+                    "startListening" -> {
+                        sttHandler.startListening { text, error ->
+                            if (error != null) {
+                                result.error("STT_ERROR", error, null)
+                            } else {
+                                result.success(text)
+                            }
+                        }
+                    }
+
+                    "stopListening" -> {
+                        sttHandler.stopListening()
+                        result.success(true)
+                    }
+
+                    else -> result.notImplemented()
+                }
+            }
     }
 
     override fun onRequestPermissionsResult(
@@ -211,8 +269,15 @@ class MainActivity : FlutterActivity() {
         if (requestCode == CAMERA_PERMISSION_REQUEST) {
             val granted = grantResults.isNotEmpty() &&
                 grantResults[0] == PackageManager.PERMISSION_GRANTED
-            pendingPermissionResult?.success(granted)
-            pendingPermissionResult = null
+            val callbacks = pendingCameraPermissionResults.toList()
+            pendingCameraPermissionResults.clear()
+            callbacks.forEach { it.success(granted) }
+        } else if (requestCode == AUDIO_PERMISSION_REQUEST) {
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            val callbacks = pendingAudioPermissionResults.toList()
+            pendingAudioPermissionResults.clear()
+            callbacks.forEach { it.success(granted) }
         }
     }
 
@@ -221,9 +286,20 @@ class MainActivity : FlutterActivity() {
         if (::ttsHandler.isInitialized) {
             ttsHandler.stop()
         }
+        if (::sttHandler.isInitialized) {
+            sttHandler.stopListening()
+        }
     }
 
     override fun onDestroy() {
+        val camCallbacks = pendingCameraPermissionResults.toList()
+        pendingCameraPermissionResults.clear()
+        camCallbacks.forEach { it.success(false) }
+
+        val audCallbacks = pendingAudioPermissionResults.toList()
+        pendingAudioPermissionResults.clear()
+        audCallbacks.forEach { it.success(false) }
+
         if (::cameraController.isInitialized) {
             cameraController.release()
         }
@@ -233,6 +309,9 @@ class MainActivity : FlutterActivity() {
         mlExecutor.shutdown()
         if (::ttsHandler.isInitialized) {
             ttsHandler.shutdown()
+        }
+        if (::sttHandler.isInitialized) {
+            sttHandler.shutdown()
         }
         super.onDestroy()
     }

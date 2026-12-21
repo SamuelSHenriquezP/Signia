@@ -9,6 +9,7 @@ class PhraseBar extends StatelessWidget {
   final VoidCallback onDeleteLast;
   final VoidCallback onClear;
   final bool hasWords;
+  final ValueChanged<String>? onChanged;
 
   const PhraseBar({
     super.key,
@@ -18,6 +19,7 @@ class PhraseBar extends StatelessWidget {
     required this.onDeleteLast,
     required this.onClear,
     required this.hasWords,
+    this.onChanged,
   });
 
   @override
@@ -28,6 +30,7 @@ class PhraseBar extends StatelessWidget {
       children: [
         TextField(
           controller: controller,
+          onChanged: onChanged,
           maxLines: 2,
           minLines: 1,
           style: Theme.of(context).textTheme.bodyLarge?.copyWith(

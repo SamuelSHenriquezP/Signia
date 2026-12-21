@@ -47,6 +47,7 @@ class CameraService {
   Stream<HolisticFrame> get holisticFrames {
     _frameStream ??= _holisticChannel
         .receiveBroadcastStream()
+        .handleError((_) {})
         .where((event) => event is Map)
         .map((event) => HolisticFrame.fromPlatformMap(event as Map));
     return _frameStream!;

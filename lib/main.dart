@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import 'ui/translator_screen.dart';
+import 'ui/signia_shell.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -49,7 +49,7 @@ class _SigniaAppState extends State<SigniaApp> {
           brightness: Brightness.dark,
         ),
       ),
-      home: TranslatorScreen(
+      home: SigniaShell(
         themeMode: _themeMode,
         onToggleTheme: _toggleTheme,
       ),
