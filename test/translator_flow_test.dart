@@ -33,23 +33,40 @@ class _Model extends AndroidTfliteBackend {
 }
 
 class _Learning extends SelfLearningEngine {
-  _Learning() : super(prototypeStore: PrototypeStore()) {
+  final bool persistPrototype;
+  _Learning({this.persistPrototype = false})
+      : super(prototypeStore: PrototypeStore()) {
     autoLearnEnabled = false;
   }
   String? correctedClip;
+  final List<String> confirmedLabels = [];
+  int savedRawFrameCount = 0;
   @override
   Future<LearningFeedbackResult> confirmOrCorrectSign({
     required String confirmedLabel,
     String? predictedLabel,
     List<double>? embedding,
     AvatarClip3D? capturedClip,
+    List<HolisticFrame>? rawFrames,
+    String? feedbackType,
   }) async {
     correctedClip = capturedClip?.label;
+    confirmedLabels.add(confirmedLabel);
+    if (rawFrames != null) savedRawFrameCount += rawFrames.length;
+    if (persistPrototype &&
+        embedding != null &&
+        embedding.length == PrototypeStore.embeddingDim) {
+      prototypeStore.addExample(confirmedLabel, embedding);
+    }
     return LearningFeedbackResult(
       label: confirmedLabel,
       addedNewVariant: true,
-      totalVariants: 1,
-      correctedFromMismatch: true,
+      totalVariants: variantCountFor(confirmedLabel),
+      totalSamples: repetitionCountFor(confirmedLabel) == 0
+          ? 1
+          : repetitionCountFor(confirmedLabel),
+      correctedFromMismatch:
+          predictedLabel != null && predictedLabel != confirmedLabel,
     );
   }
 }
@@ -132,6 +149,89 @@ void main() {
       expect(find.text('Corregir'), findsNothing);
       await send(6);
       expect(find.text('Hambre'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'Active learning asks on recognition, learns on Sí, and asks to teach unknown gestures',
+    (tester) async {
+      tester.view.physicalSize = const Size(320, 680);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final camera = _Camera();
+      final model = _Model();
+      final learning = _Learning(persistPrototype: true);
+      addTearDown(camera.frames.close);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: TranslatorScreen(
+              themeMode: ThemeMode.light,
+              onToggleTheme: () {},
+              cameraService: camera,
+              cameraPermissionGranted: true,
+              modelReady: true,
+              tfliteBackend: model,
+              selfLearningEngine: learning,
+              prototypeStore: learning.prototypeStore,
+            ),
+          ),
+        ),
+      );
+      int time = 0;
+      Future<void> send(
+        int count, {
+        bool leftHand = false,
+        bool rightHand = true,
+        double moveStep = 0.0,
+      }) async {
+        for (var i = 0; i < count; i++) {
+          time += 70;
+          camera.frames.add(
+            buildSyntheticFrame(
+              timestampMs: time,
+              rightWristOffsetX: moveStep * i,
+              tx: leftHand ? moveStep * i : 0.0,
+              includeFace: false,
+              includeLeftHand: leftHand,
+              includeRightHand: rightHand,
+            ),
+          );
+          await tester.pump(const Duration(milliseconds: 70));
+        }
+        await tester.pump();
+      }
+
+      // 1. Recognition triggers interactive question "¿Es correcto?" -> tap Sí -> learns immediately
+      await send(6);
+      expect(find.text('¿Es correcto?'), findsOneWidget);
+      await tester.tap(find.text('Sí'));
+      await tester.pump();
+      expect(learning.confirmedLabels, ['Ayuda']);
+      expect(find.textContaining('IA aprendió «Ayuda»'), findsOneWidget);
+      expect(find.text('¿Es correcto?'), findsNothing);
+
+      // Clear hands to reset gesture state
+      await send(10, rightHand: false);
+
+      // 2. Unrecognized clear moving two-hand gesture triggers "¿Qué seña hiciste?" -> Enseñar
+      model.output = [0.99, 0.002, 0.002, 0.002, 0.002, 0.002];
+      await send(12, leftHand: true, rightHand: true, moveStep: 0.03);
+      await send(8, leftHand: false, rightHand: false);
+      expect(find.text('¿Qué seña hiciste?'), findsOneWidget);
+      await tester.tap(find.text('Enseñar'));
+      await tester.pumpAndSettle();
+      expect(find.text('Enseñar seña a la IA'), findsOneWidget);
+      await tester.enterText(find.byType(TextField), 'Café');
+      await tester.pump();
+      await tester.tap(find.text('Guardar'));
+      await tester.pumpAndSettle();
+      expect(learning.confirmedLabels, ['Ayuda', 'Café']);
+      expect(learning.savedRawFrameCount, greaterThan(0));
+      expect(find.textContaining('Café'), findsWidgets);
+
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );

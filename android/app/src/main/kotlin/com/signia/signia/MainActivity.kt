@@ -11,6 +11,7 @@ import android.os.Looper
 import android.provider.MediaStore
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -174,6 +175,44 @@ class MainActivity : FlutterActivity() {
                             result.success(savedLocation)
                         } catch (e: Throwable) {
                             result.error("EXPORT_ERROR", e.message ?: e.toString(), null)
+                        }
+                    }
+
+                    "shareFile" -> {
+                        val sourcePath = call.argument<String>("sourcePath")
+                        val subject = call.argument<String>("subject") ?: "Signia datos de entrenamiento LSC"
+                        if (sourcePath.isNullOrBlank()) {
+                            result.error("INVALID_ARGS", "Missing sourcePath", null)
+                            return@setMethodCallHandler
+                        }
+                        try {
+                            val srcFile = File(sourcePath)
+                            if (!srcFile.exists()) {
+                                result.error("NOT_FOUND", "Source file not found", null)
+                                return@setMethodCallHandler
+                            }
+                            // Copy into cacheDir so FileProvider always has clean read permission
+                            val shareFile = File(cacheDir, srcFile.name)
+                            srcFile.copyTo(shareFile, overwrite = true)
+                            val uri = FileProvider.getUriForFile(
+                                this,
+                                "${applicationContext.packageName}.fileprovider",
+                                shareFile
+                            )
+                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_STREAM, uri)
+                                putExtra(Intent.EXTRA_SUBJECT, subject)
+                                putExtra(
+                                    Intent.EXTRA_TEXT,
+                                    "Muestras reales de señas LSC para auto-reentrenar Signia (${srcFile.name})"
+                                )
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            startActivity(Intent.createChooser(shareIntent, "Enviar datos a desarrollo"))
+                            result.success(true)
+                        } catch (e: Throwable) {
+                            result.error("SHARE_ERROR", e.message ?: e.toString(), null)
                         }
                     }
 

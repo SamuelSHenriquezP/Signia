@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../camera/holistic_frame.dart';
 import '../ml/avatar_pose_3d.dart';
 import '../ml/avatar_to_machine_trainer.dart';
 import '../ml/self_learning_engine.dart';
@@ -16,11 +17,13 @@ import 'humanoid_avatar_3d.dart';
 class AvatarConfirmSheet extends StatefulWidget {
   final String predictedLabel;
   final AvatarClip3D? capturedClip;
+  final List<HolisticFrame>? capturedRawFrames;
   final List<double>? capturedEmbedding;
   final List<String> currentPhraseGlosses;
   final String currentComposedPhrase;
   final SignVocabulary vocabulary;
   final SelfLearningEngine selfLearningEngine;
+  final bool isUnknownGesture;
   final ValueChanged<String>? onLabelCorrected;
   final ValueChanged<String>? onPhraseLearned;
   final VoidCallback? onLearnedChanged;
@@ -29,11 +32,13 @@ class AvatarConfirmSheet extends StatefulWidget {
     super.key,
     required this.predictedLabel,
     required this.capturedClip,
+    this.capturedRawFrames,
     required this.capturedEmbedding,
     required this.currentPhraseGlosses,
     required this.currentComposedPhrase,
     required this.vocabulary,
     required this.selfLearningEngine,
+    this.isUnknownGesture = false,
     this.onLabelCorrected,
     this.onPhraseLearned,
     this.onLearnedChanged,
@@ -72,6 +77,8 @@ class _AvatarConfirmSheetState extends State<AvatarConfirmSheet> {
       predictedLabel: widget.predictedLabel,
       embedding: widget.capturedEmbedding,
       capturedClip: widget.capturedClip,
+      rawFrames: widget.capturedRawFrames,
+      feedbackType: 'confirmed',
     );
     widget.onLearnedChanged?.call();
     if (!mounted) return;
@@ -99,16 +106,24 @@ class _AvatarConfirmSheetState extends State<AvatarConfirmSheet> {
     setState(() => _saving = true);
     final res = await widget.selfLearningEngine.confirmOrCorrectSign(
       confirmedLabel: actual,
-      predictedLabel: widget.predictedLabel,
+      predictedLabel: widget.isUnknownGesture ? null : widget.predictedLabel,
       embedding: widget.capturedEmbedding,
       capturedClip: widget.capturedClip,
+      rawFrames: widget.capturedRawFrames,
+      feedbackType: widget.isUnknownGesture ? 'taught_unknown' : 'corrected',
     );
     if (!mounted) return;
     widget.onLabelCorrected?.call(actual);
     widget.onLearnedChanged?.call();
     Navigator.pop(context);
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('Se corrigió la última seña a «${res.label}».')),
+      SnackBar(
+        content: Text(
+          widget.isUnknownGesture
+              ? 'IA aprendió «${res.label}» (${res.totalSamples} reps).'
+              : 'Corregido y aprendido «${res.label}» (${res.totalSamples} reps).',
+        ),
+      ),
     );
   }
 
@@ -139,13 +154,14 @@ class _AvatarConfirmSheetState extends State<AvatarConfirmSheet> {
     final signNames =
         widget.vocabulary.signEntries
             .map((e) => e.name)
-            .where((name) => name != widget.predictedLabel)
+            .where((name) =>
+                widget.isUnknownGesture || name != widget.predictedLabel)
             .toSet()
             .toList()
           ..sort();
     final clips = <AvatarClip3D>[
       if (widget.capturedClip != null) widget.capturedClip!,
-      if (!_showCorrectionPicker)
+      if (!_showCorrectionPicker && !widget.isUnknownGesture)
         ...widget.selfLearningEngine.referenceClipsFor(widget.predictedLabel),
     ];
 
@@ -168,14 +184,18 @@ class _AvatarConfirmSheetState extends State<AvatarConfirmSheet> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        _showCorrectionPicker
-                            ? 'Corregir seña'
-                            : 'Revisar gesto',
+                        widget.isUnknownGesture
+                            ? 'Enseñar seña a la IA'
+                            : (_showCorrectionPicker
+                                ? 'Corregir seña'
+                                : 'Revisar gesto'),
                         style: Theme.of(context).textTheme.titleMedium
                             ?.copyWith(fontWeight: FontWeight.w800),
                       ),
                       Text(
-                        'Signia entendió «${widget.predictedLabel}»',
+                        widget.isUnknownGesture
+                            ? 'Dile a Signia qué seña hiciste para aprenderla al instante'
+                            : 'Signia entendió «${widget.predictedLabel}»',
                         style: Theme.of(context).textTheme.bodySmall
                             ?.copyWith(color: scheme.primary),
                       ),
@@ -290,7 +310,8 @@ class _AvatarConfirmSheetState extends State<AvatarConfirmSheet> {
                     onPressed:
                         _saving ||
                             _correction.isEmpty ||
-                            _correction == widget.predictedLabel
+                            (!widget.isUnknownGesture &&
+                                _correction == widget.predictedLabel)
                         ? null
                         : _saveCorrection,
                     icon: const Icon(Icons.check_rounded, size: 18),

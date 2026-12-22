@@ -1,8 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../camera/holistic_frame.dart';
 import 'avatar_pose_3d.dart';
 import 'lsc_reference_clips_store.dart';
 import 'prototype_store.dart';
@@ -86,12 +89,14 @@ class LearningFeedbackResult {
   final String label;
   final bool addedNewVariant;
   final int totalVariants;
+  final int totalSamples;
   final bool correctedFromMismatch;
 
   const LearningFeedbackResult({
     required this.label,
     required this.addedNewVariant,
     required this.totalVariants,
+    this.totalSamples = 1,
     required this.correctedFromMismatch,
   });
 }
@@ -106,6 +111,7 @@ class SelfLearningEngine {
   static const int maxReferenceClipsPerSign = 4;
   static const int maxPendingItems = 20;
   static const double _noveltyThreshold = 0.91;
+  static const MethodChannel _cameraChannel = MethodChannel('com.signia/camera');
 
   final PrototypeStore prototypeStore;
   final Map<String, List<AvatarClip3D>> _referenceClips = {};
@@ -117,12 +123,14 @@ class SelfLearningEngine {
   bool autoLearnEnabled = true;
   int _totalConfirmed = 0;
   int _totalAutoLearned = 0;
+  int _savedDevFeedbackCount = 0;
   int _lastAutoLearnMs = -100000;
 
   SelfLearningEngine({required this.prototypeStore});
 
   int get totalConfirmed => _totalConfirmed;
   int get totalAutoLearned => _totalAutoLearned;
+  int get savedDevFeedbackCount => _savedDevFeedbackCount;
   List<LearnedPhraseRule> get learnedPhrases =>
       List<LearnedPhraseRule>.unmodifiable(_learnedPhrases);
   List<PendingLearningItem> get pendingQueue =>
@@ -144,6 +152,12 @@ class SelfLearningEngine {
   int variantCountFor(String label) {
     final proto = prototypeStore.getByLabel(label);
     return proto?.samples.length ?? 0;
+  }
+
+  /// Returns total reinforced repetitions recorded for [label].
+  int repetitionCountFor(String label) {
+    final proto = prototypeStore.getByLabel(label);
+    return proto?.sampleCount ?? 0;
   }
 
   /// Queues a confirmed suggestion ("¿Intentaste decir...?") for later review
@@ -228,11 +242,16 @@ class SelfLearningEngine {
   }
 
   /// User explicitly confirms or corrects a captured sign using the 3D Avatar.
+  /// Also appends the real raw [HolisticFrame] sequence to the cumulative
+  /// development feedback corpus (`signia_dev_feedback.jsonl`) for continuous
+  /// model retraining.
   Future<LearningFeedbackResult> confirmOrCorrectSign({
     required String confirmedLabel,
     String? predictedLabel,
     List<double>? embedding,
     AvatarClip3D? capturedClip,
+    List<HolisticFrame>? rawFrames,
+    String? feedbackType,
   }) async {
     final cleanLabel = confirmedLabel.trim();
     bool addedNewVariant = false;
@@ -257,6 +276,45 @@ class SelfLearningEngine {
       final cKey = _normKey(cleanLabel);
       final map = _confusionCounts.putIfAbsent(pKey, () => <String, int>{});
       map[cKey] = (map[cKey] ?? 0) + 1;
+    } else if (predictedLabel != null && predictedLabel.trim().isNotEmpty) {
+      // User confirmed the predicted sign really IS right: gently decay any old
+      // confusion penalties against this class so priors never get stuck.
+      final pKey = _normKey(predictedLabel);
+      final map = _confusionCounts[pKey];
+      if (map != null && map.isNotEmpty) {
+        for (final k in map.keys.toList(growable: false)) {
+          final next = (map[k] ?? 0) - 1;
+          if (next <= 0) {
+            map.remove(k);
+          } else {
+            map[k] = next;
+          }
+        }
+        if (map.isEmpty) _confusionCounts.remove(pKey);
+      }
+    }
+
+    // Persist the raw landmark capture permanently for continuous retraining
+    final resolvedType = feedbackType ??
+        (corrected
+            ? 'corrected'
+            : (predictedLabel == null || predictedLabel.trim().isEmpty)
+                ? 'taught_unknown'
+                : 'confirmed');
+    final framesToSave = (rawFrames != null && rawFrames.isNotEmpty)
+        ? rawFrames
+        : (capturedClip != null && capturedClip.frames.isNotEmpty
+            ? capturedClip.frames
+                .map((p) => p.toHolisticFrame())
+                .toList(growable: false)
+            : null);
+    if (framesToSave != null && framesToSave.isNotEmpty) {
+      await _appendDevFeedbackRecord(
+        label: cleanLabel,
+        predictedLabel: predictedLabel,
+        feedbackType: resolvedType,
+        frames: framesToSave,
+      );
     }
 
     _totalConfirmed++;
@@ -266,6 +324,7 @@ class SelfLearningEngine {
       label: cleanLabel,
       addedNewVariant: addedNewVariant,
       totalVariants: variantCountFor(cleanLabel),
+      totalSamples: repetitionCountFor(cleanLabel),
       correctedFromMismatch: corrected,
     );
   }
@@ -364,13 +423,13 @@ class SelfLearningEngine {
 
     double sum = 0.0;
     for (final entry in corrections.entries) {
-      if (entry.value < 2) continue; // Require at least 2 corrections before biasing
+      if (entry.value < 1) continue; // Learn immediately from the 1st correction
       final targetIdx = _findLabelIndex(vocabulary, entry.key);
       if (targetIdx <= 0 || targetIdx >= probs.length) continue;
-      // Bounded gentle shift (max 0.14) toward the user's confirmed correction
-      final shift = (entry.value * 0.04).clamp(0.0, 0.14);
+      // Progressive bounded shift (0.10 on 1st correction -> up to 0.24)
+      final shift = (0.04 + entry.value * 0.06).clamp(0.0, 0.24);
       probs[targetIdx] = (probs[targetIdx] + shift).clamp(0.0, 1.0);
-      probs[bestIdx] = (probs[bestIdx] - shift * 0.5).clamp(0.0, 1.0);
+      probs[bestIdx] = (probs[bestIdx] - shift * 0.65).clamp(0.0, 1.0);
     }
 
     for (final v in probs) {
@@ -427,6 +486,149 @@ class SelfLearningEngine {
       hash = (hash * 0x01000193) & 0xffffffff;
     }
     return hash.toRadixString(16).padLeft(8, '0');
+  }
+
+  String _rawFramesFingerprint(
+    String label,
+    String feedbackType,
+    List<HolisticFrame> frames,
+  ) {
+    final first = frames.first;
+    final last = frames.last;
+    final fw = first.hasRightHand
+        ? first.rightHand.first
+        : (first.hasLeftHand ? first.leftHand.first : Landmark3D.zero);
+    final lw = last.hasRightHand
+        ? last.rightHand.first
+        : (last.hasLeftHand ? last.leftHand.first : Landmark3D.zero);
+    final sig = '$label|$feedbackType|${frames.length}|'
+        '${first.timestampMs}|${last.timestampMs}|'
+        '${fw.x.toStringAsFixed(3)}|${lw.y.toStringAsFixed(3)}';
+    int hash = 0x811c9dc5;
+    for (int i = 0; i < sig.length; i++) {
+      hash ^= sig.codeUnitAt(i);
+      hash = (hash * 0x01000193) & 0xffffffff;
+    }
+    return hash.toRadixString(16).padLeft(8, '0');
+  }
+
+  /// Appends a single live feedback sample permanently to `signia_dev_feedback.jsonl`.
+  Future<void> _appendDevFeedbackRecord({
+    required String label,
+    String? predictedLabel,
+    required String feedbackType,
+    required List<HolisticFrame> frames,
+    String participantId = 'USER_LIVE',
+  }) async {
+    try {
+      final dir = await getApplicationDocumentsDirectory();
+      final file = File('${dir.path}/signia_dev_feedback.jsonl');
+      final clipId = _rawFramesFingerprint(label, feedbackType, frames);
+      final record = {
+        'clip_id': clipId,
+        'participant_id': participantId,
+        'split': 'train_refs',
+        'label': label,
+        if (predictedLabel != null && predictedLabel.trim().isNotEmpty)
+          'predicted_label': predictedLabel.trim(),
+        'feedback_type': feedbackType,
+        'captured_at_iso': DateTime.now().toIso8601String(),
+        'frame_count': frames.length,
+        'frames': frames.map((f) => f.toJson()).toList(growable: false),
+      };
+      await file.writeAsString('${jsonEncode(record)}\n', mode: FileMode.append);
+      _savedDevFeedbackCount++;
+    } catch (_) {
+      // No-op in host unit tests without path_provider.
+    }
+  }
+
+  /// Builds a deduplicated development bundle (combining all raw live feedback
+  /// captures + any extra confirmed 3D variants), copies it into Android
+  /// `Descargas/Signia/`, and optionally opens the native Share sheet so the
+  /// user can send it directly to the development PC for continuous retraining.
+  Future<({String? savedLocation, int totalSamples, bool shared})>
+      exportAndSendToDevelopment({bool openShareSheet = true}) async {
+    try {
+      final dir = await getApplicationDocumentsDirectory();
+      final liveFile = File('${dir.path}/signia_dev_feedback.jsonl');
+      final seenIds = <String>{};
+      final linesOut = <String>[];
+
+      if (await liveFile.exists()) {
+        for (final raw in await liveFile.readAsLines()) {
+          final trimmed = raw.trim();
+          if (trimmed.isEmpty) continue;
+          try {
+            final map = jsonDecode(trimmed) as Map<String, dynamic>;
+            final cid = map['clip_id'] as String?;
+            if (cid != null && cid.isNotEmpty) {
+              if (!seenIds.add(cid)) continue;
+            }
+            linesOut.add(trimmed);
+          } catch (_) {
+            // Skip malformed line.
+          }
+        }
+      }
+
+      // Include any avatar-confirmed reference clips not already in liveFile
+      final extraPayload = buildJsonlExport(existingClipIds: seenIds);
+      for (final line in extraPayload.split('\n')) {
+        final trimmed = line.trim();
+        if (trimmed.isNotEmpty) linesOut.add(trimmed);
+      }
+
+      if (linesOut.isEmpty) {
+        return (savedLocation: null, totalSamples: 0, shared: false);
+      }
+
+      final now = DateTime.now();
+      final stamp =
+          '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}_'
+          '${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}';
+      final fileName = 'signia_feedback_$stamp.jsonl';
+      final bundleFile = File('${dir.path}/$fileName');
+      await bundleFile.writeAsString('${linesOut.join('\n')}\n', flush: true);
+
+      String savedLocation = bundleFile.path;
+      bool shared = false;
+      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+        try {
+          final exported = await _cameraChannel.invokeMethod<String>(
+            'exportFileToDownloads',
+            {'sourcePath': bundleFile.path, 'fileName': fileName},
+          );
+          if (exported != null && exported.isNotEmpty) {
+            savedLocation = exported;
+          }
+        } catch (_) {
+          // Keep internal path if MediaStore export fails.
+        }
+        if (openShareSheet) {
+          try {
+            shared = (await _cameraChannel.invokeMethod<bool>(
+                  'shareFile',
+                  {
+                    'sourcePath': bundleFile.path,
+                    'subject': 'Signia LSC feedback (${linesOut.length} muestras)',
+                  },
+                )) ??
+                false;
+          } catch (_) {
+            shared = false;
+          }
+        }
+      }
+      _savedDevFeedbackCount = linesOut.length;
+      return (
+        savedLocation: savedLocation,
+        totalSamples: linesOut.length,
+        shared: shared,
+      );
+    } catch (_) {
+      return (savedLocation: null, totalSamples: 0, shared: false);
+    }
   }
 
   /// Serializes user-confirmed 3D Avatar clips into JSONL lines directly
@@ -618,6 +820,7 @@ class SelfLearningEngine {
       'auto_learn_enabled': autoLearnEnabled,
       'total_confirmed': _totalConfirmed,
       'total_auto_learned': _totalAutoLearned,
+      'saved_dev_feedback_count': _savedDevFeedbackCount,
       'confusion_counts': _confusionCounts,
       'learned_phrases': _learnedPhrases.map((e) => e.toJson()).toList(),
       'pending_queue': _pendingQueue.map((e) => e.toJson()).toList(),
@@ -652,6 +855,17 @@ class SelfLearningEngine {
       autoLearnEnabled = (data['auto_learn_enabled'] as bool?) ?? true;
       _totalConfirmed = (data['total_confirmed'] as num?)?.toInt() ?? 0;
       _totalAutoLearned = (data['total_auto_learned'] as num?)?.toInt() ?? 0;
+      _savedDevFeedbackCount =
+          (data['saved_dev_feedback_count'] as num?)?.toInt() ?? 0;
+      final liveFile = File('${dir.path}/signia_dev_feedback.jsonl');
+      if (await liveFile.exists()) {
+        final lineCount = (await liveFile.readAsLines())
+            .where((l) => l.trim().isNotEmpty)
+            .length;
+        if (lineCount > _savedDevFeedbackCount) {
+          _savedDevFeedbackCount = lineCount;
+        }
+      }
 
       _confusionCounts.clear();
       final rawConf = data['confusion_counts'] as Map<String, dynamic>? ?? {};

@@ -299,6 +299,8 @@ class _PersonalCalibrationScreenState extends State<PersonalCalibrationScreen> {
         confirmedLabel: label,
         embedding: emb,
         capturedClip: clip,
+        rawFrames: List<HolisticFrame>.of(_recordedRawFrames),
+        feedbackType: 'calibration',
       );
     } else {
       widget.prototypeStore.addExample(label, emb);
@@ -812,24 +814,25 @@ class _PersonalCalibrationScreenState extends State<PersonalCalibrationScreen> {
               ),
             ),
             if (widget.selfLearningEngine != null &&
-                widget.selfLearningEngine!.totalReferenceClips > 0)
-              TextButton.icon(
+                (widget.selfLearningEngine!.totalReferenceClips > 0 ||
+                    widget.selfLearningEngine!.savedDevFeedbackCount > 0))
+              FilledButton.tonalIcon(
                 onPressed: () async {
                   final res = await widget.selfLearningEngine!
-                      .exportVariantsToJsonl();
+                      .exportAndSendToDevelopment(openShareSheet: true);
                   if (!context.mounted) return;
                   ScaffoldMessenger.of(context).showSnackBar(
                     SnackBar(
                       content: Text(
-                        res.path != null
-                            ? '+${res.newlyExported} nuevas variantes agregadas (${res.totalInFile} totales) en ${res.path}'
-                            : 'No se pudo exportar variantes.',
+                        res.totalSamples > 0
+                            ? '${res.totalSamples} muestras guardadas en ${res.savedLocation ?? "Descargas/Signia"} para autoentrenamiento'
+                            : 'No hay muestras nuevas para exportar.',
                       ),
                     ),
                   );
                 },
-                icon: const Icon(Icons.file_download_outlined, size: 18),
-                label: const Text('Exportar .jsonl'),
+                icon: const Icon(Icons.send_rounded, size: 17),
+                label: const Text('Enviar a desarrollo'),
               ),
           ],
         ),

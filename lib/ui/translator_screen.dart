@@ -125,6 +125,7 @@ class _TranslatorScreenState extends State<TranslatorScreen>
   bool _isMuted = false;
   bool _naturalSpanishMode = true;
   bool _autoReadCompletePhrase = true;
+  bool _interactiveLearningMode = true;
   bool _liveFingerspelling = false;
   bool _frameInFlight = false;
   bool _hasPendingFrame = false;
@@ -133,8 +134,18 @@ class _TranslatorScreenState extends State<TranslatorScreen>
   bool _pausedForModal = false;
   List<ClassScore> _suggestions = const [];
   Timer? _suggestionTimer;
+  String? _confirmQuestionWord;
+  Timer? _confirmQuestionTimer;
+  bool _unrecognizedPromptVisible = false;
+  Timer? _unrecognizedPromptTimer;
+  String? _learningFeedbackBanner;
+  Timer? _learningFeedbackTimer;
   AvatarClip3D? _acceptedClip;
+  List<HolisticFrame>? _acceptedRawFrames;
   List<double>? _acceptedEmbedding;
+  AvatarClip3D? _unrecognizedClip;
+  List<HolisticFrame>? _unrecognizedRawFrames;
+  List<double>? _unrecognizedEmbedding;
   String _prefixBeforeLastClause = '';
   RnmCue _lastClauseCue = RnmCue.neutral;
   bool _reviewing = false;
@@ -192,6 +203,7 @@ class _TranslatorScreenState extends State<TranslatorScreen>
   void _resetTransientBuffersOnResume() {
     _recognizer?.reset();
     _dismissSuggestions();
+    _dismissActiveQuestions();
     _snapshot = null;
     _hasPendingFrame = false;
     _latestFrameIngested = false;
@@ -325,6 +337,9 @@ class _TranslatorScreenState extends State<TranslatorScreen>
   void dispose() {
     _voiceReplyTimer?.cancel();
     _suggestionTimer?.cancel();
+    _confirmQuestionTimer?.cancel();
+    _unrecognizedPromptTimer?.cancel();
+    _learningFeedbackTimer?.cancel();
     _sttService.stop();
     _detachFrameStream();
     if (_ownsServices) {
@@ -431,6 +446,20 @@ class _TranslatorScreenState extends State<TranslatorScreen>
                 onTap: () {
                   Navigator.pop(ctx);
                   _openCalibration();
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.cloud_upload_outlined),
+                title: const Text('Enviar datos a desarrollo'),
+                subtitle: Text(
+                  _selfLearningEngine.savedDevFeedbackCount > 0 ||
+                          _selfLearningEngine.totalReferenceClips > 0
+                      ? '${_selfLearningEngine.savedDevFeedbackCount > 0 ? _selfLearningEngine.savedDevFeedbackCount : _selfLearningEngine.totalReferenceClips} muestras guardadas · Descargas/Signia y compartir'
+                      : 'Guarda tus confirmaciones y correcciones en .jsonl',
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _sendFeedbackToDevelopment();
                 },
               ),
               ListTile(
@@ -570,12 +599,29 @@ class _TranslatorScreenState extends State<TranslatorScreen>
       if (emitted != null && emitted.isNotEmpty) {
         _onSignRecognized(emitted);
         _dismissSuggestions();
+        _dismissUnrecognizedPrompt();
       } else if (snap.suggestions.isNotEmpty) {
         _suggestions = snap.suggestions;
+        _dismissConfirmQuestion();
+        _dismissUnrecognizedPrompt();
         _suggestionTimer?.cancel();
-        _suggestionTimer = Timer(const Duration(seconds: 3), () {
+        _suggestionTimer = Timer(const Duration(seconds: 4), () {
           if (mounted) setState(_dismissSuggestions);
         });
+      } else if (snap.unrecognizedGestureDetected &&
+          _interactiveLearningMode &&
+          _suggestions.isEmpty &&
+          _confirmQuestionWord == null) {
+        _unrecognizedClip = rec.lastUnrecognizedClip;
+        _unrecognizedRawFrames = rec.lastUnrecognizedRawFrames;
+        _unrecognizedEmbedding = rec.lastUnrecognizedEmbedding;
+        if (_unrecognizedEmbedding != null) {
+          _unrecognizedPromptVisible = true;
+          _unrecognizedPromptTimer?.cancel();
+          _unrecognizedPromptTimer = Timer(const Duration(seconds: 7), () {
+            if (mounted) setState(_dismissUnrecognizedPrompt);
+          });
+        }
       }
       if (snap.autoLearnedVariant) {
         widget.onPendingChanged?.call();
@@ -631,6 +677,160 @@ class _TranslatorScreenState extends State<TranslatorScreen>
     _suggestions = const [];
   }
 
+  void _dismissConfirmQuestion() {
+    _confirmQuestionTimer?.cancel();
+    _confirmQuestionWord = null;
+  }
+
+  void _dismissUnrecognizedPrompt() {
+    _unrecognizedPromptTimer?.cancel();
+    _unrecognizedPromptVisible = false;
+  }
+
+  void _dismissActiveQuestions() {
+    _dismissConfirmQuestion();
+    _dismissUnrecognizedPrompt();
+  }
+
+  void _showLearningFeedback(String message) {
+    _learningFeedbackTimer?.cancel();
+    setState(() => _learningFeedbackBanner = message);
+    _learningFeedbackTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted) setState(() => _learningFeedbackBanner = null);
+    });
+  }
+
+  Future<void> _sendFeedbackToDevelopment() async {
+    final res = await _selfLearningEngine.exportAndSendToDevelopment(
+      openShareSheet: true,
+    );
+    if (!mounted) return;
+    if (res.totalSamples == 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Aún no hay muestras guardadas. Confirma, corrige o enseña señas primero.',
+          ),
+        ),
+      );
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          '${res.totalSamples} muestras listas en ${res.savedLocation ?? "Descargas/Signia"}',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _confirmQuestionYes() async {
+    final word = _confirmQuestionWord;
+    if (word == null || word.isEmpty) return;
+    final emb = _acceptedEmbedding;
+    final clip = _acceptedClip;
+    final raw = _acceptedRawFrames;
+    setState(_dismissConfirmQuestion);
+    final res = await _selfLearningEngine.confirmOrCorrectSign(
+      confirmedLabel: word,
+      predictedLabel: word,
+      embedding: emb,
+      capturedClip: clip,
+      rawFrames: raw,
+      feedbackType: 'confirmed',
+    );
+    widget.onPendingChanged?.call();
+    if (!mounted) return;
+    HapticFeedback.selectionClick();
+    _showLearningFeedback(
+      'IA aprendió «${res.label}» · ${res.totalSamples} reps',
+    );
+  }
+
+  Future<void> _acceptSuggestionAndLearn(ClassScore sug) async {
+    final rec = _recognizer;
+    final emb = rec?.lastCapturedEmbedding;
+    final clip = rec?.lastCapturedClip;
+    final raw = rec?.lastCapturedRawFrames;
+    final pred = rec?.lastCapturedPredictedLabel;
+    setState(() {
+      _dismissSuggestions();
+      _dismissActiveQuestions();
+      _onSignRecognized(sug.label, askConfirmation: false);
+      _rebuildRecognizer();
+      if (_latestFrame?.hasAnyHand == true) {
+        _recognizer?.markPhrasePending(_latestFrame!.timestampMs);
+      } else {
+        _finalizeActiveClauseOnPause();
+      }
+    });
+    if (emb != null) {
+      final res = await _selfLearningEngine.confirmOrCorrectSign(
+        confirmedLabel: sug.label,
+        predictedLabel: pred,
+        embedding: emb,
+        capturedClip: clip,
+        rawFrames: raw,
+        feedbackType: 'confirmed',
+      );
+      widget.onPendingChanged?.call();
+      if (mounted) {
+        _showLearningFeedback(
+          'IA aprendió «${res.label}» · ${res.totalSamples} reps',
+        );
+      }
+    }
+  }
+
+  Future<void> _openTeachUnknownSheet({
+    AvatarClip3D? clip,
+    List<HolisticFrame>? rawFrames,
+    List<double>? embedding,
+  }) async {
+    if (_reviewing) return;
+    _reviewing = true;
+    _trackingTimeout?.cancel();
+    _ttsService.stop();
+    _dismissSuggestions();
+    _dismissActiveQuestions();
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => AvatarConfirmSheet(
+        predictedLabel: '',
+        capturedClip: clip,
+        capturedRawFrames: rawFrames,
+        capturedEmbedding: embedding,
+        currentPhraseGlosses: const [],
+        currentComposedPhrase: '',
+        vocabulary: _vocabulary,
+        selfLearningEngine: _selfLearningEngine,
+        isUnknownGesture: true,
+        onLearnedChanged: widget.onPendingChanged,
+        onLabelCorrected: (taughtLabel) {
+          if (!mounted) return;
+          setState(() {
+            _onSignRecognized(taughtLabel, askConfirmation: false);
+          });
+          final reps = _selfLearningEngine.repetitionCountFor(taughtLabel);
+          _showLearningFeedback('IA aprendió «$taughtLabel» · $reps reps');
+        },
+      ),
+    );
+    if (!mounted) return;
+    setState(() {
+      _reviewing = false;
+      _dismissSuggestions();
+      _dismissActiveQuestions();
+      _rebuildRecognizer();
+      if (_phraseWords.isNotEmpty && _latestFrame != null) {
+        _recognizer?.markPhrasePending(_latestFrame!.timestampMs);
+      }
+    });
+    _watchTracking();
+  }
+
   String _trackingHint() {
     final f = _latestFrame;
     if (!_cameraGranted) return 'Activa la cámara para empezar';
@@ -644,7 +844,7 @@ class _TranslatorScreenState extends State<TranslatorScreen>
     return 'Prueba «Hola» con la mano abierta junto a la sien';
   }
 
-  void _onSignRecognized(String word) {
+  void _onSignRecognized(String word, {bool askConfirmation = true}) {
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     // Short UI safety debounce only; SignDecisionEngine owns neutral-dip and
     // repeat-cooldown logic so intentional repeats after lowering hands work.
@@ -656,12 +856,22 @@ class _TranslatorScreenState extends State<TranslatorScreen>
     final rec = _recognizer;
     // Preserve the accepted sample even if a later guess replaces the live clip.
     _acceptedClip = rec?.lastCapturedClip;
+    _acceptedRawFrames = rec?.lastCapturedRawFrames;
     _acceptedEmbedding = rec?.lastCapturedEmbedding;
     _lastRecognizedWord = word;
     _lastAcceptedWordMs = nowMs;
     _phraseWords.add(word);
     _lastClauseGlosses = List<String>.unmodifiable(_phraseWords);
     _syncPhraseController();
+    if (askConfirmation && _interactiveLearningMode) {
+      _confirmQuestionWord = word;
+      _confirmQuestionTimer?.cancel();
+      _confirmQuestionTimer = Timer(const Duration(seconds: 8), () {
+        if (mounted) setState(_dismissConfirmQuestion);
+      });
+    } else {
+      _dismissConfirmQuestion();
+    }
     // Speak individual words immediately only when complete-phrase auto-read is OFF;
     // when ON, the natural composed Spanish clause is spoken cleanly once on pause.
     if (!_autoReadCompletePhrase) {
@@ -896,6 +1106,20 @@ class _TranslatorScreenState extends State<TranslatorScreen>
                     },
                   ),
                   SwitchListTile(
+                    title: const Text('Aprendizaje activo (la IA pregunta)'),
+                    subtitle: const Text(
+                      'Pregunta si acertó o qué seña hiciste para aprender en cada repetición',
+                    ),
+                    value: _interactiveLearningMode,
+                    onChanged: (v) {
+                      setState(() {
+                        _interactiveLearningMode = v;
+                        if (!v) _dismissActiveQuestions();
+                      });
+                      setModalState(() {});
+                    },
+                  ),
+                  SwitchListTile(
                     title: const Text('Autoaprendizaje inteligente de variantes'),
                     subtitle: const Text('Aprende tu estilo automáticamente cuando hay alta confianza'),
                     value: _selfLearningEngine.autoLearnEnabled,
@@ -985,6 +1209,7 @@ class _TranslatorScreenState extends State<TranslatorScreen>
       builder: (_) => AvatarConfirmSheet(
         predictedLabel: label,
         capturedClip: _acceptedClip,
+        capturedRawFrames: _acceptedRawFrames,
         capturedEmbedding: _acceptedEmbedding,
         currentPhraseGlosses: activeGlosses,
         currentComposedPhrase: _phraseWords.isEmpty
@@ -996,6 +1221,7 @@ class _TranslatorScreenState extends State<TranslatorScreen>
         onLabelCorrected: (actual) {
           if (!mounted) return;
           setState(() {
+            _dismissActiveQuestions();
             _lastRecognizedWord = actual;
             final updated = List<String>.of(activeGlosses)..last = actual;
             _lastClauseGlosses = updated;
@@ -1006,6 +1232,8 @@ class _TranslatorScreenState extends State<TranslatorScreen>
               _replaceCommittedClause(_composeGlosses(updated, cue: _lastClauseCue));
             }
           });
+          final reps = _selfLearningEngine.repetitionCountFor(actual);
+          _showLearningFeedback('IA aprendió «$actual» · $reps reps');
         },
         onPhraseLearned: (meaning) {
           if (!mounted) return;
@@ -1555,11 +1783,203 @@ class _TranslatorScreenState extends State<TranslatorScreen>
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                // Quick "¿Intentaste decir...?" chips when needed
+                // Subtle learning confirmation toast pill
+                if (_learningFeedbackBanner != null && !isReplyingInLsc) ...[
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF064E3B).withValues(alpha: 0.88),
+                        borderRadius: BorderRadius.circular(18),
+                        border: Border.all(
+                          color: Colors.tealAccent.withValues(alpha: 0.55),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.psychology_rounded,
+                              size: 15, color: Colors.tealAccent),
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: Text(
+                              _learningFeedbackBanner!,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                ],
+
+                // Active-learning confirmation prompt after recognition: "¿Fue «X»? [Sí] [No]"
+                if (_interactiveLearningMode &&
+                    _confirmQuestionWord != null &&
+                    !hasSuggestions &&
+                    !isReplyingInLsc) ...[
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 12, vertical: 7),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF0B1120).withValues(alpha: 0.82),
+                      borderRadius: BorderRadius.circular(18),
+                      border: Border.all(
+                        color: Colors.tealAccent.withValues(alpha: 0.38),
+                      ),
+                    ),
+                    child: Wrap(
+                      alignment: WrapAlignment.spaceBetween,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(Icons.psychology_alt_rounded,
+                                size: 16, color: Colors.tealAccent),
+                            const SizedBox(width: 6),
+                            const Text(
+                              '¿Es correcto?',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        ),
+                        Wrap(
+                          spacing: 6,
+                          children: [
+                            FilledButton.tonalIcon(
+                              style: FilledButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 10, vertical: 4),
+                                backgroundColor: const Color(0xFF0F766E),
+                                foregroundColor: Colors.white,
+                              ),
+                              onPressed: _confirmQuestionYes,
+                              icon: const Icon(Icons.check_rounded, size: 15),
+                              label: const Text('Sí'),
+                            ),
+                            OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 10, vertical: 4),
+                                foregroundColor: Colors.white,
+                                side: BorderSide(
+                                  color: Colors.white.withValues(alpha: 0.35),
+                                ),
+                              ),
+                              onPressed: () {
+                                setState(_dismissConfirmQuestion);
+                                _openAvatarConfirmSheet();
+                              },
+                              icon: const Icon(Icons.edit_rounded, size: 14),
+                              label: const Text('No'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                ],
+
+                // Active-learning prompt when a clear gesture wasn't recognized
+                if (_interactiveLearningMode &&
+                    _unrecognizedPromptVisible &&
+                    !hasSuggestions &&
+                    _confirmQuestionWord == null &&
+                    !isReplyingInLsc) ...[
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 12, vertical: 7),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF0B1120).withValues(alpha: 0.82),
+                      borderRadius: BorderRadius.circular(18),
+                      border: Border.all(
+                        color: Colors.amberAccent.withValues(alpha: 0.45),
+                      ),
+                    ),
+                    child: Wrap(
+                      alignment: WrapAlignment.spaceBetween,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.help_outline_rounded,
+                                size: 16, color: Colors.amberAccent),
+                            SizedBox(width: 6),
+                            Text(
+                              '¿Qué seña hiciste?',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        ),
+                        Wrap(
+                          spacing: 6,
+                          children: [
+                            FilledButton.tonalIcon(
+                              style: FilledButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 10, vertical: 4),
+                                backgroundColor: const Color(0xFFB45309),
+                                foregroundColor: Colors.white,
+                              ),
+                              onPressed: () => _openTeachUnknownSheet(
+                                clip: _unrecognizedClip,
+                                rawFrames: _unrecognizedRawFrames,
+                                embedding: _unrecognizedEmbedding,
+                              ),
+                              icon: const Icon(Icons.school_rounded, size: 15),
+                              label: const Text('Enseñar'),
+                            ),
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(
+                                  minWidth: 28, minHeight: 28),
+                              icon: const Icon(Icons.close_rounded,
+                                  size: 16, color: Colors.white70),
+                              onPressed: () =>
+                                  setState(_dismissUnrecognizedPrompt),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                ],
+
+                // Quick "¿Quisiste decir...?" chips that learn immediately on tap
                 if (hasSuggestions) ...[
                   Wrap(
                     spacing: 8,
                     runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       for (final sug in _suggestions)
                         ActionChip(
@@ -1572,32 +1992,24 @@ class _TranslatorScreenState extends State<TranslatorScreen>
                           avatar: const Icon(Icons.auto_awesome_rounded,
                               size: 14, color: Colors.tealAccent),
                           label: Text('¿${sug.label}?'),
-                          onPressed: () {
-                            final rec = _recognizer;
-                            final emb = rec?.lastCapturedEmbedding;
-                            final clip = rec?.lastCapturedClip;
-                            final pred = rec?.lastCapturedPredictedLabel;
-                            setState(() {
-                              _dismissSuggestions();
-                              _onSignRecognized(sug.label);
-                              _rebuildRecognizer();
-                              if (_latestFrame?.hasAnyHand == true) {
-                                _recognizer?.markPhrasePending(_latestFrame!.timestampMs);
-                              } else {
-                                _finalizeActiveClauseOnPause();
-                              }
-                            });
-                            if (emb != null) {
-                              _selfLearningEngine
-                                  .queuePendingVariant(
-                                    label: sug.label,
-                                    predictedLabel: pred,
-                                    embedding: emb,
-                                    capturedClip: clip,
-                                  )
-                                  .then((_) => widget.onPendingChanged?.call());
-                            }
-                          },
+                          onPressed: () => _acceptSuggestionAndLearn(sug),
+                        ),
+                      if (_interactiveLearningMode)
+                        ActionChip(
+                          backgroundColor: Colors.black.withValues(alpha: 0.65),
+                          side: BorderSide(
+                              color: Colors.amberAccent.withValues(alpha: 0.35)),
+                          labelStyle: const TextStyle(
+                              color: Colors.amberAccent,
+                              fontWeight: FontWeight.w600),
+                          avatar: const Icon(Icons.edit_rounded,
+                              size: 14, color: Colors.amberAccent),
+                          label: const Text('Otra…'),
+                          onPressed: () => _openTeachUnknownSheet(
+                            clip: _recognizer?.lastCapturedClip,
+                            rawFrames: _recognizer?.lastCapturedRawFrames,
+                            embedding: _recognizer?.lastCapturedEmbedding,
+                          ),
                         ),
                     ],
                   ),

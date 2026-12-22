@@ -42,6 +42,10 @@ class RecognitionSnapshot {
   /// True if the engine passively auto-learned a new variant on this frame.
   final bool autoLearnedVariant;
 
+  /// True once when a clear moving gesture ended without recognition so the UI
+  /// can ask the user what sign it was and learn it immediately.
+  final bool unrecognizedGestureDetected;
+
   const RecognitionSnapshot({
     required this.phase,
     required this.newlyRecognizedSign,
@@ -60,6 +64,7 @@ class RecognitionSnapshot {
     this.targetConfidence = 0.0,
     this.phrasePauseDetected = false,
     this.autoLearnedVariant = false,
+    this.unrecognizedGestureDetected = false,
   });
 }
 
@@ -109,10 +114,18 @@ class RealtimeSignRecognizer {
   String? _lastEmittedLetter;
   int _lastLetterEmitMs = -100000;
 
-  /// Most recent captured 3D clip & embedding for instant 3D Avatar confirmation/learning.
+  /// Most recent captured 3D clip, raw camera frames & embedding for instant confirmation/learning.
   AvatarClip3D? lastCapturedClip;
+  List<HolisticFrame>? lastCapturedRawFrames;
   List<double>? lastCapturedEmbedding;
   String? lastCapturedPredictedLabel;
+
+  /// Most recent unrecognized moving gesture so the AI can ask the user what it meant.
+  AvatarClip3D? lastUnrecognizedClip;
+  List<HolisticFrame>? lastUnrecognizedRawFrames;
+  List<double>? lastUnrecognizedEmbedding;
+  double _peakGestureMotion = 0.0;
+  bool _emittedDuringCurrentGesture = false;
 
   DecisionOutcome _lastOutcome = const DecisionOutcome(
     phase: RecognizerPhase.waiting,
@@ -174,6 +187,8 @@ class RealtimeSignRecognizer {
     _idleFramesWithoutHands = 0;
     _lastIngested = null;
     _lastMotionEnergy = 0.0;
+    _peakGestureMotion = 0.0;
+    _emittedDuringCurrentGesture = false;
     _leftReach = _rightReach = 0;
     _lastTargetConfidence = 0.0;
     _hasUnspokenPhrase = false;
@@ -196,9 +211,19 @@ class RealtimeSignRecognizer {
     _lastIngested = _ingestOnly(frame);
   }
 
-  ({Float32List feat, bool hasHands, bool phrasePauseDetected})? _lastIngested;
+  ({
+    Float32List feat,
+    bool hasHands,
+    bool phrasePauseDetected,
+    bool unrecognizedGestureDetected,
+  })? _lastIngested;
 
-  ({Float32List feat, bool hasHands, bool phrasePauseDetected}) _ingestOnly(
+  ({
+    Float32List feat,
+    bool hasHands,
+    bool phrasePauseDetected,
+    bool unrecognizedGestureDetected,
+  }) _ingestOnly(
     HolisticFrame frame,
   ) {
     if (_frameTimestamps.isNotEmpty &&
@@ -227,6 +252,7 @@ class RealtimeSignRecognizer {
     _leftReach = reach(_leftReach, frame.hasLeftHand, 2);
     _rightReach = reach(_rightReach, frame.hasRightHand, 5);
     bool phrasePauseDetected = false;
+    bool unrecognizedGestureDetected = false;
 
     // Honor 1..3-frame GapFill bridges from HolisticFeatureExtractor so brief
     // motion-blur tracking drops never reset the temporal window or EMA state.
@@ -239,10 +265,35 @@ class RealtimeSignRecognizer {
       _steadyLetter = null;
       _steadyLetterFrames = 0;
       _lastEmittedLetter = null;
+      // Right before clearing the window, capture a clear unrecognized gesture
+      // so the AI can ask the user "¿Qué seña hiciste?" and learn it live.
+      if (_idleFramesWithoutHands == 4 &&
+          !_emittedDuringCurrentGesture &&
+          _window.length >= 10 &&
+          _peakGestureMotion >= 0.45 &&
+          _lastOutcome.suggestions.isEmpty) {
+        final tensor = HolisticFeatureExtractor.resampleSequence(
+          _window.toList(growable: false),
+          targetLength: vocabulary.sequenceLength,
+        );
+        final rawCopy = _rawWindow.toList(growable: false);
+        lastUnrecognizedRawFrames = rawCopy;
+        lastUnrecognizedEmbedding = PrototypeStore.computeEmbedding(tensor);
+        lastUnrecognizedClip = AvatarClip3D.fromHolisticFrames(
+          'Seña nueva',
+          rawCopy,
+          sourceTag: 'Gesto sin reconocer',
+        );
+        unrecognizedGestureDetected = true;
+      }
       // 3 gap-fill frames + 5 post-gap frames = 8 total raw no-hand frames
-      if (_idleFramesWithoutHands >= 5 && _window.isNotEmpty) {
-        _window.clear();
-        _rawWindow.clear();
+      if (_idleFramesWithoutHands >= 5) {
+        if (_window.isNotEmpty) {
+          _window.clear();
+          _rawWindow.clear();
+        }
+        _peakGestureMotion = 0.0;
+        _emittedDuringCurrentGesture = false;
       }
       // 3 gap-fill frames + 7 post-gap frames = 10 total raw no-hand frames
       if (_hasUnspokenPhrase &&
@@ -262,6 +313,7 @@ class RealtimeSignRecognizer {
         feat: feat,
         hasHands: false,
         phrasePauseDetected: phrasePauseDetected,
+        unrecognizedGestureDetected: unrecognizedGestureDetected,
       );
     }
 
@@ -278,6 +330,9 @@ class RealtimeSignRecognizer {
     final lSpeed = feat[HolisticConstants.dynamicsOffset + 96];
     final rSpeed = feat[HolisticConstants.dynamicsOffset + 97];
     _lastMotionEnergy = math.max(lSpeed, rSpeed);
+    if (_lastMotionEnergy > _peakGestureMotion) {
+      _peakGestureMotion = _lastMotionEnergy;
+    }
 
     // Also detect phrase pause if user holds hands still after finishing signs
     if (_hasUnspokenPhrase &&
@@ -292,6 +347,7 @@ class RealtimeSignRecognizer {
       feat: feat,
       hasHands: true,
       phrasePauseDetected: phrasePauseDetected,
+      unrecognizedGestureDetected: false,
     );
   }
 
@@ -304,12 +360,14 @@ class RealtimeSignRecognizer {
         : _ingestOnly(frame);
     _lastIngested = null;
     bool phrasePauseDetected = ingested.phrasePauseDetected;
+    bool unrecognizedGestureDetected = ingested.unrecognizedGestureDetected;
     bool autoLearnedVariant = false;
     if (!ingested.hasHands) {
       return _buildSnapshot(
         frame,
         emitted: null,
         phrasePauseDetected: phrasePauseDetected,
+        unrecognizedGestureDetected: unrecognizedGestureDetected,
       );
     }
 
@@ -391,19 +449,27 @@ class RealtimeSignRecognizer {
           if (match != null && match.similarity >= 0.72) {
             final idx = _indexOfLabel(match.label);
             if (idx > 0 && idx < chosenProbs.length) {
-              // Blend the entire distribution. Updating only one class and
-              // renormalizing made even a perfect calibration lose to NINGUNA.
-              final strongMatch = match.similarity >= 0.93 &&
-                  match.margin >= 0.06 && _lastMotionEnergy > 0.25;
-              final weight = strongMatch ? 0.70 : 0.30;
+              // Proportional fusion so user-taught repetitions immediately
+              // improve recognition on the very next attempt (not only at >=0.93).
+              final activeMotion = _lastMotionEnergy > 0.20 || _peakGestureMotion > 0.25;
+              final double weight;
+              if (match.similarity >= 0.90 && match.margin >= 0.05 && activeMotion) {
+                weight = 0.72;
+              } else if (match.similarity >= 0.84 && match.margin >= 0.04 && activeMotion) {
+                weight = 0.58;
+              } else if (match.similarity >= 0.76 && match.margin >= 0.03) {
+                weight = 0.36;
+              } else {
+                weight = 0.22;
+              }
               for (int i = 0; i < chosenProbs.length; i++) {
                 chosenProbs[i] *= 1 - weight;
               }
               chosenProbs[idx] += weight * match.similarity;
               _renormalize(chosenProbs);
             } else if (idx < 0 &&
-                match.similarity >= 0.82 &&
-                match.margin >= 0.05 &&
+                match.similarity >= 0.80 &&
+                match.margin >= 0.04 &&
                 frame.timestampMs - _lastCustomEmitMs >= 950) {
               customLabelEmitted = match.label;
               customSim = match.similarity;
@@ -534,12 +600,14 @@ class RealtimeSignRecognizer {
           final labelForClip = emitted ?? _lastOutcome.suggestions.first.label;
           final rawFrames = _rawWindow.toList(growable: false);
           final sliceStart = math.max(0, rawFrames.length - chosenSliceLen);
+          final slicedRaw = rawFrames.sublist(sliceStart);
           final clip = AvatarClip3D.fromHolisticFrames(
             labelForClip,
-            rawFrames.sublist(sliceStart),
+            slicedRaw,
             sourceTag: 'Gesto capturado',
           );
           lastCapturedClip = clip;
+          lastCapturedRawFrames = slicedRaw;
           lastCapturedEmbedding = liveEmb;
           lastCapturedPredictedLabel = labelForClip;
 
@@ -560,6 +628,7 @@ class RealtimeSignRecognizer {
         }
 
         if (emitted != null) {
+          _emittedDuringCurrentGesture = true;
           markPhrasePending(frame.timestampMs);
           _flushWindowAfterEmit();
         }
@@ -583,6 +652,7 @@ class RealtimeSignRecognizer {
       emitted: emitted,
       phrasePauseDetected: phrasePauseDetected,
       autoLearnedVariant: autoLearnedVariant,
+      unrecognizedGestureDetected: unrecognizedGestureDetected,
     );
   }
 
@@ -629,6 +699,7 @@ class RealtimeSignRecognizer {
     required String? emitted,
     bool phrasePauseDetected = false,
     bool autoLearnedVariant = false,
+    bool unrecognizedGestureDetected = false,
   }) {
     return RecognitionSnapshot(
       phase: _lastOutcome.phase,
@@ -648,6 +719,7 @@ class RealtimeSignRecognizer {
       targetConfidence: _lastTargetConfidence,
       phrasePauseDetected: phrasePauseDetected,
       autoLearnedVariant: autoLearnedVariant,
+      unrecognizedGestureDetected: unrecognizedGestureDetected,
     );
   }
 
@@ -662,6 +734,7 @@ class RealtimeSignRecognizer {
     // gesture can NEVER re-trigger a rapid duplicate recognition.
     _window.clear();
     _rawWindow.clear();
+    _peakGestureMotion = 0.0;
   }
 
   int _indexOfLabel(String label) {

@@ -13,7 +13,7 @@ import '../features/holistic_constants.dart';
 /// individual L2-normalized exemplar embeddings for multi-sample k-NN matching,
 /// preserving natural user variations without over-smoothing them.
 class SignPrototype {
-  static const int maxSamplesPerLabel = 8;
+  static const int maxSamplesPerLabel = 14;
 
   final String label;
   final int sampleCount;
@@ -162,8 +162,22 @@ class PrototypeStore {
     }
 
     final updatedSamples = <List<double>>[...existing.samples, sampleEmbedding];
+    // Preserve diverse variants (close-up, normal, fast, slow) when at capacity
+    // by evicting the older sample that is most redundant with another sample.
     while (updatedSamples.length > SignPrototype.maxSamplesPerLabel) {
-      updatedSamples.removeAt(0);
+      int evictIdx = 0;
+      double highestPairSim = -2.0;
+      final limit = updatedSamples.length - 1; // keep newest sample
+      for (int i = 0; i < limit; i++) {
+        for (int j = i + 1; j < updatedSamples.length; j++) {
+          final sim = _dot(updatedSamples[i], updatedSamples[j]);
+          if (sim > highestPairSim) {
+            highestPairSim = sim;
+            evictIdx = i;
+          }
+        }
+      }
+      updatedSamples.removeAt(evictIdx);
     }
 
     final blended = Float64List(embeddingDim);
