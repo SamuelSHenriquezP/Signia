@@ -121,44 +121,50 @@ class AvatarPose3D {
 
     Landmark3D mid;
     double sw;
-    double xFlip;
+    // Deterministic anatomical orientation (never flip on noisy earDx!)
+    const double xFlip = 1.0;
     if (shouldersOk) {
       mid = (lSh + rSh) * 0.5;
       final dx = lSh.x - rSh.x;
       final dy = lSh.y - rSh.y;
-      sw = math.max(math.sqrt(dx * dx + dy * dy), 0.05);
-      xFlip = dx < 0 ? -1.0 : 1.0;
+      sw = math.max(math.sqrt(dx * dx + dy * dy), 0.08).clamp(0.08, 1.10);
     } else {
-      // Close-up fallback from head/ears/eyes so the 3D avatar still follows your hands accurately
+      // Close-up fallback from head/ears/eyes so the 3D avatar stays rock-steady
       final nose = iso(frame.pose[0]);
       final lEar = iso(frame.pose[7]);
       final rEar = iso(frame.pose[8]);
-      final earDx = lEar.x - rEar.x;
       final earDist = math.sqrt(
-        earDx * earDx + math.pow(lEar.y - rEar.y, 2),
+        math.pow(lEar.x - rEar.x, 2) + math.pow(lEar.y - rEar.y, 2),
       );
-      sw = math.max(earDist * 3.05, 0.24 * aspect).clamp(0.10, 1.20);
+      sw = math.max(earDist * 3.05, 0.24 * aspect).clamp(0.12, 1.10);
       mid = Landmark3D(nose.x, nose.y + sw * 0.56, nose.z + sw * 0.12);
-      xFlip = earDx < 0 ? -1.0 : 1.0;
     }
+
+    Landmark3D clampBody(Landmark3D v) => Landmark3D(
+          v.x.clamp(-1.45, 1.45),
+          v.y.clamp(-1.05, 1.45),
+          v.z.clamp(-1.15, 0.35),
+        );
 
     Landmark3D norm(Landmark3D p) {
       final v = (iso(p) - mid) / sw;
-      return Landmark3D(v.x * xFlip, v.y, v.z);
+      return clampBody(Landmark3D(v.x * xFlip, v.y, v.z));
     }
 
     // MediaPipe HandLandmarker Z is wrist-relative (hand[0].z ≈ 0.0):
-    // anchor all 21 hand landmarks to the real 3D body wrist Z so live imitation
-    // places hands cleanly in front of the avatar's body instead of behind her back!
+    // anchor all 21 hand landmarks to a clean clamped wrist Z so live imitation
+    // places hands smoothly in front of the avatar's body (never behind or exploding!)
     List<Landmark3D> normHandAnchored(
       List<Landmark3D> rawHand,
       Landmark3D anchorWrist,
     ) {
       final wRawZ = rawHand[0].z;
+      final safeAnchorZ = anchorWrist.z.clamp(-0.95, -0.25);
       return rawHand.map((hp) {
-        final vx = ((hp.x * aspect) - mid.x) / sw * xFlip;
-        final vy = (hp.y - mid.y) / sw;
-        final vz = anchorWrist.z + ((hp.z - wRawZ) * aspect / sw) * 0.65;
+        final vx = (((hp.x * aspect) - mid.x) / sw * xFlip).clamp(-1.55, 1.55);
+        final vy = ((hp.y - mid.y) / sw).clamp(-1.15, 1.55);
+        final vz = (safeAnchorZ + ((hp.z - wRawZ) * aspect / sw) * 0.65)
+            .clamp(-1.25, 0.25);
         return Landmark3D(vx, vy, vz);
       }).toList(growable: false);
     }
@@ -167,8 +173,14 @@ class AvatarPose3D {
     final rHipRaw = frame.pose[24];
     final hipsVisible = lHipRaw.visibility > 0.35 && rHipRaw.visibility > 0.35;
 
-    final poseLw = norm(frame.pose[15]);
-    final poseRw = norm(frame.pose[16]);
+    final poseLs = shouldersOk ? norm(rawLSh) : const Landmark3D(0.50, 0.0, 0.0);
+    final poseRs = shouldersOk ? norm(rawRSh) : const Landmark3D(-0.50, 0.0, 0.0);
+    final poseLw = frame.pose[15].visibility > 0.40
+        ? norm(frame.pose[15])
+        : const Landmark3D(0.56, 1.05, -0.18);
+    final poseRw = frame.pose[16].visibility > 0.40
+        ? norm(frame.pose[16])
+        : const Landmark3D(-0.56, 1.05, -0.18);
 
     final leftHand = frame.hasLeftHand
         ? normHandAnchored(frame.leftHand, poseLw)
@@ -176,6 +188,30 @@ class AvatarPose3D {
     final rightHand = frame.hasRightHand
         ? normHandAnchored(frame.rightHand, poseRw)
         : const <Landmark3D>[];
+
+    // If a hand is NOT visible, relax that arm calmly instead of feeding hallucinated offscreen pose wrists
+    final finalLw = leftHand.isNotEmpty
+        ? leftHand[0]
+        : const Landmark3D(0.56, 1.05, -0.18);
+    final finalRw = rightHand.isNotEmpty
+        ? rightHand[0]
+        : const Landmark3D(-0.56, 1.05, -0.18);
+
+    // Synthesize clean anatomical elbow when close-up elbows are offscreen
+    final finalLe = frame.pose[13].visibility > 0.45 && shouldersOk
+        ? norm(frame.pose[13])
+        : clampBody(Landmark3D(
+            (poseLs.x + finalLw.x) * 0.5 + 0.28,
+            math.max(poseLs.y, finalLw.y) + 0.32,
+            (poseLs.z + finalLw.z) * 0.5 + 0.12,
+          ));
+    final finalRe = frame.pose[14].visibility > 0.45 && shouldersOk
+        ? norm(frame.pose[14])
+        : clampBody(Landmark3D(
+            (poseRs.x + finalRw.x) * 0.5 - 0.28,
+            math.max(poseRs.y, finalRw.y) + 0.32,
+            (poseRs.z + finalRw.z) * 0.5 + 0.12,
+          ));
 
     double pitch = 0.0;
     double yaw = 0.0;
@@ -186,49 +222,52 @@ class AvatarPose3D {
     if (frame.hasFace) {
       final lEye = iso(frame.face[HolisticConstants.faceIdxLeftEyeOuter]);
       final rEye = iso(frame.face[HolisticConstants.faceIdxRightEyeOuter]);
-      final eyeVec = rEye - lEye;
-      roll = (math.atan2(eyeVec.y, eyeVec.x) / math.pi).clamp(-0.6, 0.6);
-      yaw = (math.atan2(-eyeVec.z, math.max(eyeVec.x.abs(), 1e-4)) / math.pi)
-          .clamp(-0.6, 0.6);
+      final noseTip = iso(frame.face[HolisticConstants.faceIdxNoseTip]);
       final fh = iso(frame.face[HolisticConstants.faceIdxForehead]);
       final ch = iso(frame.face[HolisticConstants.faceIdxChin]);
-      final vert = ch - fh;
-      pitch = (math.atan2(-vert.z, math.max(vert.y.abs(), 1e-4)) / math.pi)
-          .clamp(-0.6, 0.6);
+
+      final eyeVec = rEye - lEye;
+      final eyeMid = (lEye + rEye) * 0.5;
+      final interocular = math.max(
+        math.sqrt(eyeVec.x * eyeVec.x + eyeVec.y * eyeVec.y),
+        0.02,
+      );
+      final faceHeight = math.max((ch.y - fh.y).abs(), 0.04);
+
+      // Crisp 2D+3D head pose: nose horizontal shift = real yaw, nose vertical ratio = real pitch
+      roll = (math.atan2(eyeVec.y, eyeVec.x) * 0.85).clamp(-0.55, 0.55);
+      final noseRelX = (noseTip.x - eyeMid.x) / interocular;
+      yaw = (noseRelX * 1.45 * xFlip).clamp(-0.65, 0.65);
+      final noseRelY = (noseTip.y - fh.y) / faceHeight;
+      pitch = ((noseRelY - 0.52) * 2.2).clamp(-0.55, 0.55);
 
       final uLip = iso(frame.face[HolisticConstants.faceIdxLipUpperInner]);
       final lLip = iso(frame.face[HolisticConstants.faceIdxLipLowerInner]);
-      final interocular = math.max(
-        math.sqrt(eyeVec.x * eyeVec.x + eyeVec.y * eyeVec.y + eyeVec.z * eyeVec.z),
-        0.02,
-      );
       final lipGap = math.sqrt(
-        math.pow(uLip.x - lLip.x, 2) +
-            math.pow(uLip.y - lLip.y, 2) +
-            math.pow(uLip.z - lLip.z, 2),
+        math.pow(uLip.x - lLip.x, 2) + math.pow(uLip.y - lLip.y, 2),
       );
-      mouthOpen = (lipGap / interocular * 2.2).clamp(0.0, 1.0);
+      mouthOpen = ((lipGap / interocular - 0.03) * 3.4).clamp(0.0, 1.0);
 
       final lCorner = iso(frame.face[HolisticConstants.faceIdxLipLeftCorner]);
       final rCorner = iso(frame.face[HolisticConstants.faceIdxLipRightCorner]);
       final mouthCenterY = (uLip.y + lLip.y) * 0.5;
       final cornerLift = (mouthCenterY - (lCorner.y + rCorner.y) * 0.5) / interocular;
-      smile = (cornerLift * 5.0).clamp(-1.0, 1.0);
+      smile = (cornerLift * 6.5).clamp(-1.0, 1.0);
 
       final eyeUp = iso(frame.face[HolisticConstants.faceIdxLeftEyeUpper1]);
       final brow = iso(frame.face[HolisticConstants.faceIdxLeftBrowMid]);
-      browRaise = (((eyeUp.y - brow.y) / interocular - 0.28) * 4.0).clamp(-1.0, 1.0);
+      browRaise = (((eyeUp.y - brow.y) / interocular - 0.26) * 5.2).clamp(-1.0, 1.0);
     }
 
     return AvatarPose3D(
       timestampMs: ts,
       nose: norm(frame.pose[0]),
-      leftShoulder: norm(frame.pose[11]),
-      rightShoulder: norm(frame.pose[12]),
-      leftElbow: norm(frame.pose[13]),
-      rightElbow: norm(frame.pose[14]),
-      leftWrist: leftHand.isNotEmpty ? leftHand[0] : norm(frame.pose[15]),
-      rightWrist: rightHand.isNotEmpty ? rightHand[0] : norm(frame.pose[16]),
+      leftShoulder: poseLs,
+      rightShoulder: poseRs,
+      leftElbow: finalLe,
+      rightElbow: finalRe,
+      leftWrist: finalLw,
+      rightWrist: finalRw,
       leftHip: hipsVisible ? norm(lHipRaw) : const Landmark3D(0.34, 1.32, 0.0),
       rightHip:
           hipsVisible ? norm(rHipRaw) : const Landmark3D(-0.34, 1.32, 0.0),

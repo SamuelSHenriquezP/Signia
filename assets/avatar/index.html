@@ -1124,6 +1124,8 @@
       }
 
       setMorph('mouthSmile', Math.max(0, smile));
+      setMorph('cheekSquintLeft', Math.max(0, smile * 0.45));
+      setMorph('cheekSquintRight', Math.max(0, smile * 0.45));
       setMorph('mouthFrownLeft', Math.max(0, -smile));
       setMorph('mouthFrownRight', Math.max(0, -smile));
       setMorph('browDownLeft', Math.max(0, -brow));
@@ -1132,6 +1134,7 @@
       setMorph('browOuterUpLeft', Math.max(0, brow * 0.85));
       setMorph('browOuterUpRight', Math.max(0, brow * 0.85));
       setMorph('mouthOpen', Math.max(0, mouth));
+      setMorph('jawOpen', Math.max(0, mouth * 0.75));
     }
 
     const clock = new THREE.Clock();

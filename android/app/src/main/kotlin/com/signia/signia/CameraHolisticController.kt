@@ -214,11 +214,11 @@ class CameraHolisticController(
                 val options = HolisticLandmarker.HolisticLandmarkerOptions.builder()
                     .setBaseOptions(baseOptions)
                     .setRunningMode(RunningMode.LIVE_STREAM)
-                    .setMinFaceDetectionConfidence(0.45f)
-                    .setMinFacePresenceConfidence(0.45f)
-                    .setMinPoseDetectionConfidence(0.45f)
-                    .setMinPosePresenceConfidence(0.45f)
-                    .setMinHandLandmarksConfidence(0.42f)
+                    .setMinFaceDetectionConfidence(0.28f)
+                    .setMinFacePresenceConfidence(0.28f)
+                    .setMinPoseDetectionConfidence(0.28f)
+                    .setMinPosePresenceConfidence(0.28f)
+                    .setMinHandLandmarksConfidence(0.28f)
                     .setResultListener { result, inputImage ->
                         handleHolisticResult(result, inputImage)
                     }
@@ -255,10 +255,9 @@ class CameraHolisticController(
             preview.setSurfaceProvider(pv.surfaceProvider)
         }
 
-        // Balanced 360x480 analysis resolution improves MediaPipe hand landmark precision
-        // while keeping YUV->Bitmap memory low and frame latency smooth.
+        // 480x640 analysis resolution gives crisp close-up face, eyes, lips & hand landmarks
         val analysis = ImageAnalysis.Builder()
-            .setTargetResolution(Size(360, 480))
+            .setTargetResolution(Size(480, 640))
             .setTargetRotation(Surface.ROTATION_0)
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)

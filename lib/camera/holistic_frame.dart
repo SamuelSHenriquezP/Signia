@@ -108,11 +108,16 @@ class HolisticFrame {
         message: 'Ubícate frente a la cámara',
       );
     }
-    if (!hasAnyHand) {
-      return const FramingAdvice(
-        isFramed: true,
-        message: null,
-      );
+    // Warn gently ONLY when physically too close (head fills >46% of screen height)
+    if (hasFace) {
+      final fh = face[44];
+      final ch = face[45];
+      if ((ch.y - fh.y).abs() > 0.46) {
+        return const FramingAdvice(
+          isFramed: false,
+          message: 'Estás muy cerca · aléjate un paso (~60 cm) para ver tus manos',
+        );
+      }
     }
     return const FramingAdvice(isFramed: true, message: null);
   }

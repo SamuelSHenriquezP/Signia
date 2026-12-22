@@ -11,7 +11,7 @@ class OverlayLayerConfig {
   const OverlayLayerConfig({
     this.showHands = true,
     this.showBody = true,
-    this.showFace = false,
+    this.showFace = true,
     this.showMotionTrail = true,
   });
 
