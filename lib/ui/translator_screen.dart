@@ -140,7 +140,7 @@ class _TranslatorScreenState extends State<TranslatorScreen>
   bool get _isModelReady => widget.modelReady ?? _localModelReady;
   bool get _showTtsWarning =>
       widget.ttsWarningVisible ?? _localTtsWarningVisible;
-  String? get _errorMsg => widget.statusError ?? _localStatusError;
+  String? get _errorMsg => _localStatusError ?? widget.statusError;
   bool get _shouldProcessFrames => widget.isActive && !_pausedForModal;
 
   @override
@@ -506,6 +506,7 @@ class _TranslatorScreenState extends State<TranslatorScreen>
       }
 
       setState(() {
+        _localStatusError = null;
         _latestFrame = frame;
         _snapshot = snap;
         if (frame.hasLeftHand) {
@@ -521,8 +522,13 @@ class _TranslatorScreenState extends State<TranslatorScreen>
           _rightWristTrail.clear();
         }
       });
-    } catch (_) {
-      // Never crash the UI loop on a transient frame error.
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _latestFrame = frame;
+          _localStatusError = 'IA: $e';
+        });
+      }
     } finally {
       _frameInFlight = false;
     }

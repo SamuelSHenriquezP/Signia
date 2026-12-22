@@ -56,8 +56,14 @@ class AndroidTfliteBackend implements SignInferenceBackend {
     required int seqLen,
     required int featDim,
   }) async {
+    // Pass raw little-endian float32 bytes (Uint8List -> ByteArray on Android),
+    // which is 100% universal and zero-copy across all Flutter/Android versions.
+    final rawBytes = flatInput.buffer.asUint8List(
+      flatInput.offsetInBytes,
+      flatInput.lengthInBytes,
+    );
     final res = await _channel.invokeMapMethod<String, dynamic>('predict', {
-      'input': flatInput,
+      'inputBytes': rawBytes,
       'seqLen': seqLen,
       'featDim': featDim,
     });

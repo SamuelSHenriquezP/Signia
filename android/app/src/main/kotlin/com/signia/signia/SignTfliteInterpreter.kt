@@ -70,6 +70,38 @@ class SignTfliteInterpreter(private val context: Context) {
         )
     }
 
+    fun predictBytes(rawBytes: ByteArray, seqLen: Int, featDim: Int): Map<String, Any> = synchronized(lock) {
+        val interp = interpreter ?: throw IllegalStateException("TFLite model not loaded")
+        val expectedBytes = seqLen * featDim * 4
+        require(rawBytes.size == expectedBytes) {
+            "Expected $expectedBytes bytes ($seqLen x $featDim x 4), got ${rawBytes.size}"
+        }
+
+        val inputBuffer = reusableInputBuffer
+            ?.takeIf { it.capacity() == expectedBytes }
+            ?: ByteBuffer.allocateDirect(expectedBytes).order(ByteOrder.nativeOrder()).also {
+                reusableInputBuffer = it
+            }
+
+        inputBuffer.rewind()
+        inputBuffer.put(rawBytes)
+        inputBuffer.rewind()
+
+        val output = reusableOutput
+            ?.takeIf { it[0].size == numClasses }
+            ?: Array(1) { FloatArray(numClasses) }.also { reusableOutput = it }
+
+        val t0 = SystemClock.elapsedRealtimeNanos()
+        interp.run(inputBuffer, output)
+        val latencyMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0
+
+        val probs = output[0].map { it.toDouble() }
+        mapOf(
+            "probabilities" to probs,
+            "latencyMs" to latencyMs
+        )
+    }
+
     fun predict(flatInput: FloatArray, seqLen: Int, featDim: Int): Map<String, Any> = synchronized(lock) {
         val interp = interpreter ?: throw IllegalStateException("TFLite model not loaded")
         val expectedSize = seqLen * featDim

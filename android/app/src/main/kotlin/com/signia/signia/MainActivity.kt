@@ -144,20 +144,25 @@ class MainActivity : FlutterActivity() {
                     }
 
                     "predict" -> {
-                        val input = call.argument<FloatArray>("input")
+                        val inputBytes = call.argument<ByteArray>("inputBytes")
+                        val inputFloats = call.argument<FloatArray>("input")
                         val seqLen = call.argument<Int>("seqLen") ?: 48
                         val featDim = call.argument<Int>("featDim") ?: 509
-                        if (input == null) {
-                            result.error("INVALID_INPUT", "Missing FloatArray input", null)
+                        if (inputBytes == null && inputFloats == null) {
+                            result.error("INVALID_INPUT", "Missing inputBytes/input", null)
                             return@setMethodCallHandler
                         }
                         mlExecutor.execute {
                             try {
-                                val res = tfliteInterpreter.predict(input, seqLen, featDim)
+                                val res = if (inputBytes != null) {
+                                    tfliteInterpreter.predictBytes(inputBytes, seqLen, featDim)
+                                } else {
+                                    tfliteInterpreter.predict(inputFloats!!, seqLen, featDim)
+                                }
                                 mainHandler.post { result.success(res) }
                             } catch (e: Throwable) {
                                 mainHandler.post {
-                                    result.error("TFLITE_INFER_ERROR", e.message, null)
+                                    result.error("TFLITE_INFER_ERROR", e.message ?: e.toString(), null)
                                 }
                             }
                         }
