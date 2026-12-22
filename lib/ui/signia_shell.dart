@@ -203,49 +203,143 @@ class _SigniaShellState extends State<SigniaShell> with WidgetsBindingObserver {
         ),
     };
 
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final scheme = Theme.of(context).colorScheme;
+    final badgeCount = _selfLearningEngine.pendingCount > 0
+        ? '+${_selfLearningEngine.pendingCount}'
+        : (!_prototypeStore.isEmpty ? '${_prototypeStore.all.length}' : null);
+
     return Scaffold(
       body: body,
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _tabIndex,
-        onDestinationSelected: (idx) {
-          _ttsService.stop();
-          setState(() => _tabIndex = idx);
-        },
-        destinations: [
-          const NavigationDestination(
-            icon: Icon(Icons.sign_language_outlined),
-            selectedIcon: Icon(Icons.sign_language_rounded),
-            label: 'Traducir',
-          ),
-          const NavigationDestination(
-            icon: Icon(Icons.school_outlined),
-            selectedIcon: Icon(Icons.school_rounded),
-            label: 'Aprender',
-          ),
-          NavigationDestination(
-            icon: Badge(
-              isLabelVisible: !_prototypeStore.isEmpty ||
-                  _selfLearningEngine.pendingCount > 0,
-              label: Text(
-                _selfLearningEngine.pendingCount > 0
-                    ? '+${_selfLearningEngine.pendingCount}'
-                    : '${_prototypeStore.all.length}',
-              ),
-              child: const Icon(Icons.auto_fix_high_outlined),
+      bottomNavigationBar: SafeArea(
+        top: false,
+        child: Container(
+          margin: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+          decoration: BoxDecoration(
+            color: isDark
+                ? const Color(0xFF0F172A).withValues(alpha: 0.96)
+                : Colors.white.withValues(alpha: 0.96),
+            borderRadius: BorderRadius.circular(28),
+            border: Border.all(
+              color: isDark
+                  ? Colors.white.withValues(alpha: 0.10)
+                  : Colors.black.withValues(alpha: 0.08),
             ),
-            selectedIcon: Badge(
-              isLabelVisible: !_prototypeStore.isEmpty ||
-                  _selfLearningEngine.pendingCount > 0,
-              label: Text(
-                _selfLearningEngine.pendingCount > 0
-                    ? '+${_selfLearningEngine.pendingCount}'
-                    : '${_prototypeStore.all.length}',
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: isDark ? 0.42 : 0.10),
+                blurRadius: 18,
+                offset: const Offset(0, 6),
               ),
-              child: const Icon(Icons.auto_fix_high_rounded),
-            ),
-            label: 'Calibrar',
+            ],
           ),
-        ],
+          child: Row(
+            children: [
+              _PillNavItem(
+                icon: Icons.sign_language_outlined,
+                selectedIcon: Icons.sign_language_rounded,
+                label: 'Traducir',
+                selected: _tabIndex == 0,
+                primary: scheme.primary,
+                onTap: () {
+                  _ttsService.stop();
+                  setState(() => _tabIndex = 0);
+                },
+              ),
+              _PillNavItem(
+                icon: Icons.school_outlined,
+                selectedIcon: Icons.school_rounded,
+                label: 'Aprender',
+                selected: _tabIndex == 1,
+                primary: scheme.primary,
+                onTap: () {
+                  _ttsService.stop();
+                  setState(() => _tabIndex = 1);
+                },
+              ),
+              _PillNavItem(
+                icon: Icons.auto_fix_high_outlined,
+                selectedIcon: Icons.auto_fix_high_rounded,
+                label: 'Calibrar',
+                badge: badgeCount,
+                selected: _tabIndex == 2,
+                primary: scheme.primary,
+                onTap: () {
+                  _ttsService.stop();
+                  setState(() => _tabIndex = 2);
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PillNavItem extends StatelessWidget {
+  final IconData icon;
+  final IconData selectedIcon;
+  final String label;
+  final String? badge;
+  final bool selected;
+  final Color primary;
+  final VoidCallback onTap;
+
+  const _PillNavItem({
+    required this.icon,
+    required this.selectedIcon,
+    required this.label,
+    this.badge,
+    required this.selected,
+    required this.primary,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final fg = selected
+        ? primary
+        : (isDark ? Colors.white60 : Colors.black54);
+    return Expanded(
+      child: InkWell(
+        borderRadius: BorderRadius.circular(22),
+        onTap: onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOutCubic,
+          padding: const EdgeInsets.symmetric(vertical: 9),
+          decoration: BoxDecoration(
+            color: selected ? primary.withValues(alpha: 0.16) : Colors.transparent,
+            borderRadius: BorderRadius.circular(22),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Badge(
+                isLabelVisible: badge != null,
+                label: Text(badge ?? ''),
+                child: Icon(selected ? selectedIcon : icon, size: 20, color: fg),
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: fg,
+                    fontSize: 12.5,
+                    fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

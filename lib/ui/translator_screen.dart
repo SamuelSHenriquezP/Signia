@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -1140,58 +1141,71 @@ class _TranslatorScreenState extends State<TranslatorScreen>
             ),
           ),
 
-          // 2. MINIMAL FLOATING TOP BAR (Brand + Live Status + Flip Camera + Menu)
+          // 2. MINIMAL FLOATING GLASS TOP BAR (Brand + Live Status + Flip Camera + Menu)
           Positioned(
             top: 10,
-            left: 12,
-            right: 12,
+            left: 14,
+            right: 14,
             child: Row(
               children: [
                 Flexible(
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.52),
-                      borderRadius: BorderRadius.circular(24),
-                      border: Border.all(
-                        color: Colors.white.withValues(alpha: 0.16),
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          width: 8,
-                          height: 8,
-                          decoration: BoxDecoration(
-                            color: statusColor,
-                            shape: BoxShape.circle,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(24),
+                    child: BackdropFilter(
+                      filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 13, vertical: 8),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF0B1120).withValues(alpha: 0.62),
+                          borderRadius: BorderRadius.circular(24),
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.16),
                           ),
                         ),
-                        const SizedBox(width: 7),
-                        const Text(
-                          'Signia LSC',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Flexible(
-                          child: Text(
-                            '· $statusLabel',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: Colors.white70,
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 8,
+                              height: 8,
+                              decoration: BoxDecoration(
+                                color: statusColor,
+                                shape: BoxShape.circle,
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: statusColor.withValues(alpha: 0.7),
+                                    blurRadius: 6,
+                                  ),
+                                ],
+                              ),
                             ),
-                          ),
+                            const SizedBox(width: 8),
+                            const Text(
+                              'Signia LSC',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: -0.2,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                '· $statusLabel',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
-                      ],
+                      ),
                     ),
                   ),
                 ),
@@ -1472,34 +1486,54 @@ class _TranslatorScreenState extends State<TranslatorScreen>
                   const SizedBox(height: 10),
                 ],
 
-                // Clean 3-button floating dock: Hablar (Voice->LSC), Muñeca (PiP/Big/Off), Voz (Mute)
+                // Clean 3-button frosted glass floating dock: Hablar (Voice->LSC), Muñeca, Voz
                 Row(
                   children: [
                     Expanded(
                       flex: 2,
-                      child: FilledButton.icon(
-                        style: FilledButton.styleFrom(
-                          backgroundColor: _isListeningVoice
-                              ? Colors.redAccent
-                              : scheme.primary,
-                          foregroundColor: Colors.white,
-                          padding: const EdgeInsets.symmetric(vertical: 14),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(28),
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            colors: _isListeningVoice
+                                ? const [Color(0xFFEF4444), Color(0xFFF97316)]
+                                : const [Color(0xFF0D9488), Color(0xFF14B8A6)],
                           ),
+                          borderRadius: BorderRadius.circular(28),
+                          boxShadow: [
+                            BoxShadow(
+                              color: (_isListeningVoice
+                                      ? const Color(0xFFEF4444)
+                                      : const Color(0xFF14B8A6))
+                                  .withValues(alpha: 0.42),
+                              blurRadius: 14,
+                              offset: const Offset(0, 4),
+                            ),
+                          ],
                         ),
-                        onPressed: _handleVoiceListen,
-                        icon: Icon(
-                          _isListeningVoice
-                              ? Icons.stop_rounded
-                              : Icons.mic_rounded,
-                          size: 20,
-                        ),
-                        label: Text(
-                          _isListeningVoice ? 'Escuchando...' : 'Hablar',
-                          style: const TextStyle(
-                            fontWeight: FontWeight.w700,
-                            fontSize: 14.5,
+                        child: FilledButton.icon(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: Colors.transparent,
+                            shadowColor: Colors.transparent,
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(vertical: 14),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(28),
+                            ),
+                          ),
+                          onPressed: _handleVoiceListen,
+                          icon: Icon(
+                            _isListeningVoice
+                                ? Icons.stop_rounded
+                                : Icons.mic_rounded,
+                            size: 20,
+                          ),
+                          label: Text(
+                            _isListeningVoice ? 'Escuchando...' : 'Hablar',
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w800,
+                              fontSize: 14.5,
+                              letterSpacing: 0.1,
+                            ),
                           ),
                         ),
                       ),
