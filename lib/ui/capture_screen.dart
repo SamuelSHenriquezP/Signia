@@ -12,8 +12,10 @@ import '../camera/holistic_frame.dart';
 import '../ml/sign_vocabulary.dart';
 import 'holistic_overlay_painter.dart';
 
-/// Protected developer/data-collection screen to record multi-participant
-/// full holistic sequences (pose 33 + full face 468 + hands 21) into JSONL.
+/// Protected data-collection studio for recording clean, strictly separated
+/// training (`refs`) vs evaluation (`test`) holistic LSC clips in JSONL format,
+/// tagged with real-world smartphone conditions (close-up, far, 1-hand holding
+/// phone, low light, etc.) and 1-tap export to Android `Downloads/Signia/`.
 class CaptureScreen extends StatefulWidget {
   final CameraService cameraService;
   final SignVocabulary vocabulary;
@@ -29,13 +31,19 @@ class CaptureScreen extends StatefulWidget {
 }
 
 class _CaptureScreenState extends State<CaptureScreen> {
+  static const MethodChannel _cameraChannel = MethodChannel('com.signia/camera');
+
   final _participantCtrl = TextEditingController(text: 'P01');
   final _customLabelCtrl = TextEditingController();
-  String _selectedLabel = 'Buenos días';
-  bool _consentAccepted = false;
+  String _selectedLabel = 'Hola';
+  String _split = 'train_refs'; // 'train_refs' | 'test_eval'
+  String _distanceTag = 'cerca'; // 'cerca' | 'normal' | 'lejos'
+  final Set<String> _conditionTags = {'una_mano_telefono'};
+  bool _consentAccepted = true;
   bool _isRecording = false;
-  int _savedClips = 0;
-  String? _lastSavedPath;
+  int _trainClips = 0;
+  int _testClips = 0;
+  String? _lastExportInfo;
 
   final List<HolisticFrame> _buffer = [];
   HolisticFrame? _latestFrame;
@@ -45,10 +53,12 @@ class _CaptureScreenState extends State<CaptureScreen> {
   void initState() {
     super.initState();
     final signs = widget.vocabulary.entries.map((e) => e.name).toList();
-    if (signs.isNotEmpty) {
+    if (signs.contains('Hola')) {
+      _selectedLabel = 'Hola';
+    } else if (signs.isNotEmpty) {
       _selectedLabel = signs.length > 1 ? signs[1] : signs.first;
     }
-    widget.cameraService.setCaptureFullFace(true);
+    widget.cameraService.setCaptureFullFace(false);
     if (defaultTargetPlatform == TargetPlatform.android) {
       _sub = widget.cameraService.holisticFrames.listen((frame) {
         if (!mounted) return;
@@ -56,6 +66,13 @@ class _CaptureScreenState extends State<CaptureScreen> {
           _buffer.add(frame);
         }
         setState(() => _latestFrame = frame);
+      }, onError: (Object error) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+                content: Text('Se interrumpió el seguimiento de manos')),
+          );
+        }
       });
     }
   }
@@ -74,6 +91,16 @@ class _CaptureScreenState extends State<CaptureScreen> {
     return custom.isNotEmpty ? custom : _selectedLabel;
   }
 
+  String get _participantId {
+    final raw = _participantCtrl.text.trim();
+    return raw.isEmpty ? 'P01' : raw.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '');
+  }
+
+  Future<File> _jsonlFileForSplit(String split) async {
+    final dir = await getApplicationDocumentsDirectory();
+    return File('${dir.path}/signia_${split}_$_participantId.jsonl');
+  }
+
   Future<void> _toggleRecording() async {
     if (!_consentAccepted) return;
 
@@ -84,42 +111,93 @@ class _CaptureScreenState extends State<CaptureScreen> {
     }
 
     setState(() => _isRecording = false);
-    if (_buffer.isEmpty) return;
+    if (_buffer.length < 6) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Grabación muy corta (<6 cuadros), intenta de nuevo.'),
+          ),
+        );
+      }
+      return;
+    }
 
-    final pid = _participantCtrl.text.trim().isEmpty
-        ? 'P01'
-        : _participantCtrl.text.trim();
-    final dir = await getApplicationDocumentsDirectory();
-    final file = File('${dir.path}/signia_captures_$pid.jsonl');
+    final pid = _participantId;
+    final file = await _jsonlFileForSplit(_split);
     final recordedAtIso = DateTime.now().toIso8601String();
     final firstTs = _buffer.first.timestampMs;
     final lastTs = _buffer.last.timestampMs;
-    final clipId = _fnv1aHex('$pid|$_activeLabel|$recordedAtIso|${_buffer.length}|$firstTs|$lastTs');
+    final clipId = _fnv1aHex(
+      '$pid|$_split|$_activeLabel|$recordedAtIso|${_buffer.length}|$firstTs|$lastTs',
+    );
 
     final record = {
       'clip_id': clipId,
       'participant_id': pid,
+      'split': _split,
+      'distance': _distanceTag,
+      'conditions': _conditionTags.toList()..sort(),
       'consent': _consentAccepted,
       'label': _activeLabel,
       'recorded_at_iso': recordedAtIso,
       'frame_count': _buffer.length,
-      'frames': _buffer.map((f) => f.toJson(includeFullFace: true)).toList(),
+      'frames': _buffer.map((f) => f.toJson(includeFullFace: false)).toList(),
     };
     await file.writeAsString('${jsonEncode(record)}\n', mode: FileMode.append);
 
     if (mounted) {
       setState(() {
-        _savedClips++;
-        _lastSavedPath = file.path;
+        if (_split == 'train_refs') {
+          _trainClips++;
+        } else {
+          _testClips++;
+        }
       });
+      final splitLabel = _split == 'train_refs' ? 'Entrenamiento' : 'Prueba';
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            'Clip guardado (${_buffer.length} cuadros) para «$_activeLabel»',
+            'Guardado en $splitLabel: «$_activeLabel» (${_buffer.length} cuadros · $_distanceTag)',
           ),
         ),
       );
     }
+  }
+
+  Future<void> _exportToDownloads() async {
+    final exported = <String>[];
+    for (final sp in const ['train_refs', 'test_eval']) {
+      final f = await _jsonlFileForSplit(sp);
+      if (!await f.exists()) continue;
+      final stamp = DateTime.now()
+          .toIso8601String()
+          .substring(0, 16)
+          .replaceAll(':', '-');
+      final outName = 'signia_${sp}_${_participantId}_$stamp.jsonl';
+      if (defaultTargetPlatform == TargetPlatform.android) {
+        final loc = await _cameraChannel.invokeMethod<String>(
+          'exportFileToDownloads',
+          {'sourcePath': f.path, 'fileName': outName},
+        );
+        if (loc != null) exported.add(loc);
+      } else {
+        exported.add(f.path);
+      }
+    }
+
+    if (!mounted) return;
+    if (exported.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Aún no hay clips grabados para exportar.')),
+      );
+      return;
+    }
+    setState(() => _lastExportInfo = exported.join('\n'));
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Exportado en Descargas/Signia (${exported.length} archivo(s))'),
+      ),
+    );
   }
 
   @override
@@ -129,15 +207,22 @@ class _CaptureScreenState extends State<CaptureScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Modo Captura Holística (JSONL)'),
+        title: const Text('Modo Captura (Entrenar / Prueba)'),
+        actions: [
+          IconButton(
+            tooltip: 'Exportar a Descargas/Signia',
+            onPressed: _exportToDownloads,
+            icon: const Icon(Icons.download_rounded),
+          ),
+        ],
       ),
       body: ListView(
-        padding: const EdgeInsets.all(20),
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
         children: [
           AspectRatio(
-            aspectRatio: 4 / 3,
+            aspectRatio: 3 / 4,
             child: ClipRRect(
-              borderRadius: BorderRadius.circular(18),
+              borderRadius: BorderRadius.circular(20),
               child: Stack(
                 fit: StackFit.expand,
                 children: [
@@ -165,62 +250,163 @@ class _CaptureScreenState extends State<CaptureScreen> {
                       ),
                     ),
                   ),
+                  if (_isRecording)
+                    Positioned(
+                      top: 12,
+                      left: 12,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 5),
+                        decoration: BoxDecoration(
+                          color: Colors.redAccent.withValues(alpha: 0.88),
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: Text(
+                          'REC · ${_buffer.length} cuadros',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w800,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ),
+                    ),
                 ],
               ),
             ),
           ),
           const SizedBox(height: 14),
-          Card(
-            color: scheme.secondaryContainer.withValues(alpha: 0.45),
-            elevation: 0,
-            child: const Padding(
-              padding: EdgeInsets.all(14),
-              child: Text(
-                'Graba ejemplos con cuerpo (33 pts), rostro completo (468 pts) y ambas manos (21 pts) en formato JSONL local para reentrenar y ampliar el vocabulario LSC.',
+
+          // Strict Train (refs) vs Test (eval) separation
+          SegmentedButton<String>(
+            segments: [
+              ButtonSegment(
+                value: 'train_refs',
+                icon: const Icon(Icons.model_training_rounded, size: 18),
+                label: Text('Entrenar ($_trainClips)'),
               ),
-            ),
-          ),
-          const SizedBox(height: 16),
-          TextField(
-            controller: _participantCtrl,
-            decoration: const InputDecoration(
-              labelText: 'Código de participante (ej. P01, P02)',
-              border: OutlineInputBorder(),
-            ),
-          ),
-          const SizedBox(height: 14),
-          DropdownButtonFormField<String>(
-            initialValue: labels.contains(_selectedLabel) ? _selectedLabel : labels.first,
-            decoration: const InputDecoration(
-              labelText: 'Etiqueta existente (incluye NINGUNA)',
-              border: OutlineInputBorder(),
-            ),
-            items: labels
-                .map((l) => DropdownMenuItem(value: l, child: Text(l)))
-                .toList(),
-            onChanged: (v) {
-              if (v != null) setState(() => _selectedLabel = v);
-            },
-          ),
-          const SizedBox(height: 14),
-          TextField(
-            controller: _customLabelCtrl,
-            decoration: const InputDecoration(
-              labelText: 'O nueva etiqueta LSC (opcional)',
-              hintText: 'Ej. Agua, Médico, Baño...',
-              border: OutlineInputBorder(),
-            ),
+              ButtonSegment(
+                value: 'test_eval',
+                icon: const Icon(Icons.fact_check_rounded, size: 18),
+                label: Text('Prueba ($_testClips)'),
+              ),
+            ],
+            selected: {_split},
+            onSelectionChanged: (s) => setState(() => _split = s.first),
           ),
           const SizedBox(height: 12),
-          CheckboxListTile(
-            value: _consentAccepted,
-            onChanged: (v) => setState(() => _consentAccepted = v ?? false),
-            contentPadding: EdgeInsets.zero,
-            title: const Text(
-              'El participante autoriza guardar los puntos holísticos (sin video) para entrenamiento local.',
-            ),
+
+          // Real-world condition tags (close/normal/far + holding phone / 1 hand / low light)
+          Text(
+            'Distancia y condiciones reales',
+            style: Theme.of(context)
+                .textTheme
+                .labelLarge
+                ?.copyWith(fontWeight: FontWeight.w700),
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              for (final d in const [
+                ('cerca', 'De cerca'),
+                ('normal', 'Normal'),
+                ('lejos', 'De lejos'),
+              ])
+                ChoiceChip(
+                  label: Text(d.$2),
+                  selected: _distanceTag == d.$1,
+                  onSelected: (_) => setState(() => _distanceTag = d.$1),
+                ),
+              for (final c in const [
+                ('una_mano_telefono', 'Agarrando tel. (1 mano)'),
+                ('dos_manos', 'Dos manos'),
+                ('mano_izq', 'Mano izq.'),
+                ('poca_luz', 'Poca luz'),
+              ])
+                FilterChip(
+                  label: Text(c.$2),
+                  selected: _conditionTags.contains(c.$1),
+                  onSelected: (v) {
+                    setState(() {
+                      if (v) {
+                        _conditionTags.add(c.$1);
+                      } else {
+                        _conditionTags.remove(c.$1);
+                      }
+                    });
+                  },
+                ),
+            ],
+          ),
+          const SizedBox(height: 14),
+
+          Row(
+            children: [
+              Expanded(
+                flex: 1,
+                child: TextField(
+                  controller: _participantCtrl,
+                  decoration: InputDecoration(
+                    labelText: 'ID',
+                    filled: true,
+                    fillColor:
+                        scheme.surfaceContainerHighest.withValues(alpha: 0.45),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide.none,
+                    ),
+                    isDense: true,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                flex: 3,
+                child: DropdownButtonFormField<String>(
+                  initialValue: labels.contains(_selectedLabel)
+                      ? _selectedLabel
+                      : labels.first,
+                  decoration: InputDecoration(
+                    labelText: 'Seña LSC (incluye NINGUNA)',
+                    filled: true,
+                    fillColor:
+                        scheme.surfaceContainerHighest.withValues(alpha: 0.45),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide.none,
+                    ),
+                    isDense: true,
+                  ),
+                  items: labels
+                      .map((l) => DropdownMenuItem(value: l, child: Text(l)))
+                      .toList(),
+                  onChanged: (v) {
+                    if (v != null) setState(() => _selectedLabel = v);
+                  },
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: _customLabelCtrl,
+            decoration: InputDecoration(
+              labelText: 'O nueva etiqueta personalizada (opcional)',
+              hintText: 'Ej. Agua, Médico, Baño...',
+              filled: true,
+              fillColor: scheme.surfaceContainerHighest.withValues(alpha: 0.45),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(14),
+                borderSide: BorderSide.none,
+              ),
+              isDense: true,
+            ),
+            onChanged: (_) => setState(() {}),
+          ),
+          const SizedBox(height: 14),
+
           FilledButton.icon(
             onPressed: _consentAccepted ? _toggleRecording : null,
             style: FilledButton.styleFrom(
@@ -228,21 +414,63 @@ class _CaptureScreenState extends State<CaptureScreen> {
               padding: const EdgeInsets.symmetric(vertical: 16),
             ),
             icon: Icon(
-              _isRecording ? Icons.stop_circle_rounded : Icons.fiber_manual_record_rounded,
+              _isRecording
+                  ? Icons.stop_circle_rounded
+                  : Icons.fiber_manual_record_rounded,
             ),
             label: Text(
               _isRecording
                   ? 'Detener y guardar (${_buffer.length} cuadros)'
-                  : 'Grabar ejemplo de «$_activeLabel»',
+                  : 'Grabar «$_activeLabel» (${_split == 'train_refs' ? 'Entrenar' : 'Prueba'})',
             ),
           ),
-          const SizedBox(height: 18),
-          if (_savedClips > 0)
-            ListTile(
-              leading: const Icon(Icons.check_circle_outline_rounded),
-              title: Text('Clips guardados en esta sesión: $_savedClips'),
-              subtitle: Text(_lastSavedPath ?? ''),
+          const SizedBox(height: 10),
+
+          FilledButton.tonalIcon(
+            onPressed: _exportToDownloads,
+            style: FilledButton.styleFrom(
+              padding: const EdgeInsets.symmetric(vertical: 14),
             ),
+            icon: const Icon(Icons.download_rounded),
+            label: const Text('Exportar archivos a Descargas/Signia'),
+          ),
+
+          if (_lastExportInfo != null) ...[
+            const SizedBox(height: 12),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Listos para pasar al PC:',
+                      style: Theme.of(context)
+                          .textTheme
+                          .labelLarge
+                          ?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      _lastExportInfo!,
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 8),
+          CheckboxListTile(
+            value: _consentAccepted,
+            onChanged: (v) => setState(() => _consentAccepted = v ?? false),
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            title: const Text(
+              'Autorizo guardar puntos holísticos (sin video) para entrenamiento.',
+              style: TextStyle(fontSize: 12),
+            ),
+          ),
         ],
       ),
     );

@@ -1,16 +1,21 @@
 package com.signia.signia
 
 import android.Manifest
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -118,6 +123,56 @@ class MainActivity : FlutterActivity() {
                         val enabled = call.argument<Boolean>("enabled") ?: false
                         cameraController.setCaptureFullFace(enabled)
                         result.success(true)
+                    }
+
+                    "exportFileToDownloads" -> {
+                        val sourcePath = call.argument<String>("sourcePath")
+                        val fileName = call.argument<String>("fileName")
+                        if (sourcePath.isNullOrBlank() || fileName.isNullOrBlank()) {
+                            result.error("INVALID_ARGS", "Missing sourcePath or fileName", null)
+                            return@setMethodCallHandler
+                        }
+                        try {
+                            val srcFile = File(sourcePath)
+                            if (!srcFile.exists()) {
+                                result.error("NOT_FOUND", "Source file not found", null)
+                                return@setMethodCallHandler
+                            }
+                            val savedLocation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                val resolver = contentResolver
+                                val values = ContentValues().apply {
+                                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                                    put(MediaStore.Downloads.MIME_TYPE, "application/x-ndjson")
+                                    put(
+                                        MediaStore.Downloads.RELATIVE_PATH,
+                                        Environment.DIRECTORY_DOWNLOADS + "/Signia"
+                                    )
+                                }
+                                val uri = resolver.insert(
+                                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                                    values
+                                ) ?: throw IllegalStateException("MediaStore insert returned null")
+                                resolver.openOutputStream(uri)?.use { out ->
+                                    srcFile.inputStream().use { inp -> inp.copyTo(out) }
+                                }
+                                "Descargas/Signia/$fileName"
+                            } else {
+                                @Suppress("DEPRECATION")
+                                val dlDir = File(
+                                    Environment.getExternalStoragePublicDirectory(
+                                        Environment.DIRECTORY_DOWNLOADS
+                                    ),
+                                    "Signia"
+                                )
+                                dlDir.mkdirs()
+                                val dst = File(dlDir, fileName)
+                                srcFile.copyTo(dst, overwrite = true)
+                                dst.absolutePath
+                            }
+                            result.success(savedLocation)
+                        } catch (e: Throwable) {
+                            result.error("EXPORT_ERROR", e.message ?: e.toString(), null)
+                        }
                     }
 
                     else -> result.notImplemented()
