@@ -516,9 +516,14 @@ class _PersonalCalibrationScreenState extends State<PersonalCalibrationScreen> {
             initialValue: signNames.contains(_selectedSign)
                 ? _selectedSign
                 : signNames.first,
-            decoration: const InputDecoration(
+            decoration: InputDecoration(
               labelText: 'Calibrar seña existente de LSC',
-              border: OutlineInputBorder(),
+              filled: true,
+              fillColor: scheme.surfaceContainerHighest.withValues(alpha: 0.45),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(16),
+                borderSide: BorderSide.none,
+              ),
               isDense: true,
             ),
             items: signNames
@@ -531,10 +536,15 @@ class _PersonalCalibrationScreenState extends State<PersonalCalibrationScreen> {
         const SizedBox(height: 10),
         TextField(
           controller: _customCtrl,
-          decoration: const InputDecoration(
+          decoration: InputDecoration(
             labelText: 'O enseña una seña nueva personalizada (opcional)',
             hintText: 'Ej.: Ayuda, Agua, Médico, Baño...',
-            border: OutlineInputBorder(),
+            filled: true,
+            fillColor: scheme.surfaceContainerHighest.withValues(alpha: 0.45),
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(16),
+              borderSide: BorderSide.none,
+            ),
             isDense: true,
           ),
           onChanged: (_) => setState(() {}),

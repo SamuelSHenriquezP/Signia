@@ -174,9 +174,22 @@ def augment_sequence(
         out[:, :3] = xyz
         return out
 
-    # Simulate vertical smartphone framing (360x480 portrait + hips out of frame)
-    # on 40% of augmented clips so the TFLite model generalizes natively to mobile phones.
-    simulate_mobile_portrait = rng.random() < 0.40
+    # Simulate vertical smartphone framing (480x640 portrait + hips out of frame + close-up zoom)
+    # on 55% of augmented clips so the TFLite model generalizes natively to close-up mobile cameras.
+    simulate_mobile_portrait = rng.random() < 0.55
+    simulate_closeup = simulate_mobile_portrait and (rng.random() < 0.50)
+    closeup_zoom = float(rng.uniform(1.22, 1.58)) if simulate_closeup else 1.0
+    closeup_y_shift = float(rng.uniform(0.06, 0.16)) if simulate_closeup else 0.0
+
+    def _apply_closeup(arr: Optional[np.ndarray]) -> Optional[np.ndarray]:
+        if arr is None or not simulate_closeup:
+            return arr
+        out = arr.copy()
+        # Zoom around upper-center (head/chest) and compress Z slightly like close phone lens
+        out[:, 0] = (out[:, 0] - 0.5) * closeup_zoom + 0.5
+        out[:, 1] = (out[:, 1] - 0.35) * closeup_zoom + 0.35 + closeup_y_shift
+        out[:, 2] = out[:, 2] * (closeup_zoom * 0.72)
+        return out
 
     augmented: List[RawHolisticFrame] = []
     for t_idx, f in enumerate(seq):
@@ -186,20 +199,26 @@ def augment_sequence(
         drop_l = (burst_start_l <= t_idx < burst_start_l + burst_len_l) or (rng.random() < 0.04)
         drop_r = (burst_start_r <= t_idx < burst_start_r + burst_len_r) or (rng.random() < 0.04)
 
-        pose = _transform_pts(f.pose)
+        pose = _apply_closeup(_transform_pts(f.pose))
         if simulate_mobile_portrait and pose is not None and len(pose) >= 25:
             # Hide hips (visibility -> 0.0) to match torso-up smartphone framing
             pose[23, 3] = 0.0
             pose[24, 3] = 0.0
-        face = None if rng.random() < 0.05 else _transform_pts(f.face)
-        lh = None if drop_l else _transform_pts(f.left_hand, extra_drift=drift, local_jitter=0.002)
-        rh = None if drop_r else _transform_pts(f.right_hand, extra_drift=drift, local_jitter=0.002)
+            if simulate_closeup:
+                # Simulate elbows/shoulders near or below bottom edge of selfie camera
+                if pose[13, 1] > 0.92:
+                    pose[13, 3] = float(rng.uniform(0.05, 0.25))
+                if pose[14, 1] > 0.92:
+                    pose[14, 3] = float(rng.uniform(0.05, 0.25))
+        face = None if rng.random() < 0.05 else _apply_closeup(_transform_pts(f.face))
+        lh = None if drop_l else _apply_closeup(_transform_pts(f.left_hand, extra_drift=drift, local_jitter=0.002))
+        rh = None if drop_r else _apply_closeup(_transform_pts(f.right_hand, extra_drift=drift, local_jitter=0.002))
 
         augmented.append(
             RawHolisticFrame(
                 timestamp_ms=f.timestamp_ms,
-                width=360 if simulate_mobile_portrait else f.width,
-                height=480 if simulate_mobile_portrait else f.height,
+                width=480 if simulate_mobile_portrait else f.width,
+                height=640 if simulate_mobile_portrait else f.height,
                 pose=pose,
                 face=face,
                 left_hand=lh,

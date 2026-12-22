@@ -113,20 +113,28 @@ class _LearnScreenState extends State<LearnScreen> {
       child: Column(
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 10, 12, 6),
+            padding: const EdgeInsets.fromLTRB(16, 12, 12, 8),
             child: Row(
               children: [
-                Icon(Icons.school_rounded, color: scheme.primary, size: 24),
-                const SizedBox(width: 8),
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: scheme.primary.withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Icon(Icons.school_rounded,
+                      color: scheme.primary, size: 20),
+                ),
+                const SizedBox(width: 10),
                 Expanded(
                   child: Text(
                     'Aprender LSC',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context)
-                        .textTheme
-                        .titleMedium
-                        ?.copyWith(fontWeight: FontWeight.w800),
+                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: -0.3,
+                        ),
                   ),
                 ),
                 if (widget.selfLearningEngine != null)
@@ -152,9 +160,13 @@ class _LearnScreenState extends State<LearnScreen> {
                     icon: const Icon(Icons.menu_book_rounded),
                   )
                 else
-                  TextButton.icon(
+                  FilledButton.tonalIcon(
                     onPressed: _openFullCatalog,
-                    icon: const Icon(Icons.menu_book_rounded, size: 18),
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 8),
+                    ),
+                    icon: const Icon(Icons.menu_book_rounded, size: 17),
                     label: const Text('Diccionario'),
                   ),
               ],
@@ -164,10 +176,25 @@ class _LearnScreenState extends State<LearnScreen> {
             child: ListView(
               padding: const EdgeInsets.fromLTRB(16, 6, 16, 24),
               children: [
-                // Progress summary & Quick Practice hero card
-                Card(
-                  elevation: 0,
-                  color: scheme.primaryContainer.withValues(alpha: 0.55),
+                // Progress summary & Quick Practice gradient hero card
+                Container(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [
+                        scheme.primary.withValues(alpha: 0.24),
+                        scheme.secondary.withValues(alpha: 0.12),
+                      ],
+                    ),
+                    borderRadius: BorderRadius.circular(24),
+                    border: Border.all(
+                      color: scheme.primary.withValues(alpha: 0.30),
+                    ),
+                  ),
+                  child: Card(
+                    elevation: 0,
+                    color: Colors.transparent,
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(20),
                   ),
@@ -253,6 +280,7 @@ class _LearnScreenState extends State<LearnScreen> {
                       ],
                     ),
                   ),
+                ),
                 ),
                 const SizedBox(height: 18),
                 Text(

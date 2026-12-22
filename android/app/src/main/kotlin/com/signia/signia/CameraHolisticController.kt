@@ -24,6 +24,7 @@ import com.google.mediapipe.tasks.components.containers.NormalizedLandmark
 import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
+import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
 import com.google.mediapipe.tasks.vision.holisticlandmarker.HolisticLandmarker
 import com.google.mediapipe.tasks.vision.holisticlandmarker.HolisticLandmarkerResult
 import io.flutter.plugin.common.EventChannel
@@ -52,6 +53,7 @@ class CameraHolisticController(
     companion object {
         private const val TAG = "SigniaHolistic"
         private const val MODEL_ASSET = "holistic_landmarker.task"
+        private const val HAND_FALLBACK_ASSET = "hand_landmarker.task"
         private const val MIN_FRAME_INTERVAL_MS = 30L // ~33 FPS cap for millisecond-accurate natural motion capture
 
         // Exact 52-point semantic RNM Face Mesh subset (shared with Dart and Python).
@@ -85,6 +87,8 @@ class CameraHolisticController(
     private var cameraProvider: ProcessCameraProvider? = null
     @Volatile
     private var holisticLandmarker: HolisticLandmarker? = null
+    @Volatile
+    private var fallbackHandLandmarker: HandLandmarker? = null
     @Volatile
     private var eventSink: EventChannel.EventSink? = null
 
@@ -230,6 +234,26 @@ class CameraHolisticController(
 
                 holisticLandmarker = HolisticLandmarker.createFromOptions(context, options)
                 Log.i(TAG, "HolisticLandmarker initialized cleanly on background thread (CPU)")
+
+                // Independent HandLandmarker fallback for close-up selfie framing when
+                // shoulders/elbows are offscreen and HolisticLandmarker drops hand ROIs.
+                try {
+                    val handBase = BaseOptions.builder()
+                        .setModelAssetPath(HAND_FALLBACK_ASSET)
+                        .setDelegate(Delegate.CPU)
+                        .build()
+                    val handOpts = HandLandmarker.HandLandmarkerOptions.builder()
+                        .setBaseOptions(handBase)
+                        .setRunningMode(RunningMode.IMAGE)
+                        .setNumHands(2)
+                        .setMinHandDetectionConfidence(0.25f)
+                        .setMinHandPresenceConfidence(0.25f)
+                        .build()
+                    fallbackHandLandmarker = HandLandmarker.createFromOptions(context, handOpts)
+                    Log.i(TAG, "Fallback HandLandmarker initialized cleanly for close-up tracking")
+                } catch (he: Throwable) {
+                    Log.w(TAG, "Optional HandLandmarker fallback unavailable: ${he.message}")
+                }
             } catch (e: Throwable) {
                 Log.e(TAG, "Could not initialize HolisticLandmarker: ${e.message}", e)
             } finally {
@@ -323,8 +347,35 @@ class CameraHolisticController(
         try {
             val poseList = result.poseLandmarks()
             val faceList = result.faceLandmarks()
-            val leftHandList = result.leftHandLandmarks()
-            val rightHandList = result.rightHandLandmarks()
+            var leftHandList = result.leftHandLandmarks()
+            var rightHandList = result.rightHandLandmarks()
+
+            // Close-up fallback: if HolisticLandmarker dropped both hands (e.g. shoulders offscreen),
+            // run independent HandLandmarker directly on the full upright frame!
+            if (leftHandList.isEmpty() && rightHandList.isEmpty()) {
+                val fb = fallbackHandLandmarker
+                if (fb != null) {
+                    try {
+                        val handRes = fb.detect(inputImage)
+                        val hands = handRes.landmarks()
+                        val handed = handRes.handedness()
+                        for (i in hands.indices) {
+                            val label = handed.getOrNull(i)?.firstOrNull()?.categoryName() ?: ""
+                            if (label.equals("Left", ignoreCase = true)) {
+                                if (leftHandList.isEmpty()) leftHandList = hands[i]
+                            } else if (label.equals("Right", ignoreCase = true)) {
+                                if (rightHandList.isEmpty()) rightHandList = hands[i]
+                            } else if (rightHandList.isEmpty()) {
+                                rightHandList = hands[i]
+                            } else if (leftHandList.isEmpty()) {
+                                leftHandList = hands[i]
+                            }
+                        }
+                    } catch (he: Throwable) {
+                        Log.w(TAG, "Hand fallback skipped: ${he.message}")
+                    }
+                }
+            }
 
             val payload = HashMap<String, Any>(10)
             payload["timestampMs"] = result.timestampMs()
@@ -400,10 +451,12 @@ class CameraHolisticController(
         analysisExecutor.execute {
             try {
                 holisticLandmarker?.close()
+                fallbackHandLandmarker?.close()
             } catch (e: Exception) {
                 Log.w(TAG, "Error closing HolisticLandmarker: ${e.message}")
             } finally {
                 holisticLandmarker = null
+                fallbackHandLandmarker = null
             }
         }
         analysisExecutor.shutdown()

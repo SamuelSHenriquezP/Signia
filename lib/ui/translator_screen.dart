@@ -101,6 +101,7 @@ class _TranslatorScreenState extends State<TranslatorScreen>
   AvatarClip3D? _voiceReplyClip;
   String _voiceReplyText = '';
   Timer? _voiceReplyTimer;
+  final List<({bool fromVoice, String text})> _recentTurns = [];
 
   SignVocabulary _vocabulary = SignVocabulary.fallbackDefault;
   SignContextPreset _activeContext = SignContextPreset.defaults.first;
@@ -347,6 +348,8 @@ class _TranslatorScreenState extends State<TranslatorScreen>
       _voiceReplyClip = stitched;
       _voiceReplyText = text;
       _avatarMode = 2; // Expand avatar so the LSC sign reply is crystal clear
+      _recentTurns.add((fromVoice: true, text: text));
+      if (_recentTurns.length > 2) _recentTurns.removeAt(0);
     });
     _voiceReplyTimer = Timer(
       Duration(milliseconds: stitched.durationMs + 1400),
@@ -558,6 +561,10 @@ class _TranslatorScreenState extends State<TranslatorScreen>
 
     if (_autoReadCompletePhrase && clauseText.isNotEmpty) {
       _ttsService.speak(clauseText, flush: true);
+    }
+    if (clauseText.isNotEmpty) {
+      _recentTurns.add((fromVoice: false, text: clauseText));
+      if (_recentTurns.length > 2) _recentTurns.removeAt(0);
     }
     final full = _phraseController.text.trim();
     if (full.isNotEmpty &&
@@ -1413,6 +1420,82 @@ class _TranslatorScreenState extends State<TranslatorScreen>
                     ],
                   ),
                   const SizedBox(height: 8),
+                ],
+
+                // Subtle 2-turn floating conversation bubbles (Señas <-> Voz) right over camera
+                if (_recentTurns.isNotEmpty) ...[
+                  Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (final turn in _recentTurns)
+                        Align(
+                          alignment: turn.fromVoice
+                              ? Alignment.centerRight
+                              : Alignment.centerLeft,
+                          child: Padding(
+                            padding: const EdgeInsets.only(bottom: 6),
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(16),
+                              onTap: () {
+                                if (turn.fromVoice) {
+                                  _playVoiceReplyInLsc(turn.text);
+                                } else {
+                                  _ttsService.speak(turn.text,
+                                      flush: true, ignoreMute: true);
+                                }
+                              },
+                              child: Container(
+                                constraints:
+                                    const BoxConstraints(maxWidth: 250),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 12, vertical: 7),
+                                decoration: BoxDecoration(
+                                  color: (turn.fromVoice
+                                          ? const Color(0xFF0C4A6E)
+                                          : const Color(0xFF0F2928))
+                                      .withValues(alpha: 0.78),
+                                  borderRadius: BorderRadius.circular(16),
+                                  border: Border.all(
+                                    color: (turn.fromVoice
+                                            ? const Color(0xFF38BDF8)
+                                            : const Color(0xFF14B8A6))
+                                        .withValues(alpha: 0.45),
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      turn.fromVoice
+                                          ? Icons.mic_rounded
+                                          : Icons.sign_language_rounded,
+                                      size: 13,
+                                      color: turn.fromVoice
+                                          ? const Color(0xFF7DD3FC)
+                                          : const Color(0xFF5EEAD4),
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Flexible(
+                                      child: Text(
+                                        turn.text,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
                 ],
 
                 // Always-visible frosted glass live translation card (so you ALWAYS see
