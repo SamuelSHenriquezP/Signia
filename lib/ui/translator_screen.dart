@@ -1453,9 +1453,13 @@ class _TranslatorScreenState extends State<TranslatorScreen>
       statusColor = Colors.cyanAccent;
     } else {
       statusLabel = _latestFrame!.hasLeftHand && _latestFrame!.hasRightHand
-          ? 'Dos manos visibles'
-          : 'Una mano visible';
-      statusColor = Colors.tealAccent;
+          ? 'Ambas manos (I · D)'
+          : (_latestFrame!.hasLeftHand ? 'Mano izquierda (I)' : 'Mano derecha (D)');
+      statusColor = _latestFrame!.hasLeftHand && _latestFrame!.hasRightHand
+          ? Colors.tealAccent
+          : (_latestFrame!.hasLeftHand
+              ? const Color(0xFF00E5FF)
+              : const Color(0xFFFF9F1C));
     }
 
     return SafeArea(

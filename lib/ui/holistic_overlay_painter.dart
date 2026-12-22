@@ -150,10 +150,10 @@ class HolisticOverlayPainter extends CustomPainter {
 
     if (layers.showHands) {
       if (f.hasLeftHand) {
-        _drawHand(canvas, f.leftHand, project, const Color(0xFF00E5FF));
+        _drawHand(canvas, f.leftHand, project, const Color(0xFF00E5FF), 'I');
       }
       if (f.hasRightHand) {
-        _drawHand(canvas, f.rightHand, project, const Color(0xFFFF9F1C));
+        _drawHand(canvas, f.rightHand, project, const Color(0xFFFF9F1C), 'D');
       }
     }
   }
@@ -180,6 +180,7 @@ class HolisticOverlayPainter extends CustomPainter {
     List<Landmark3D> hand,
     Offset Function(Landmark3D) project,
     Color color,
+    String sideTag,
   ) {
     final linePaint = Paint()
       ..color = color.withValues(alpha: 0.85)
@@ -196,6 +197,35 @@ class HolisticOverlayPainter extends CustomPainter {
       final r = (i == 4 || i == 8 || i == 12 || i == 16 || i == 20) ? 3.8 : 2.5;
       canvas.drawCircle(project(hand[i]), r, dotPaint);
     }
+
+    // Crisp anatomical badge ('I' cyan / 'D' orange) at the wrist so left and
+    // right hands are immediately distinguishable on the live camera feed.
+    final wristPos = project(hand[0]) + const Offset(0, 14);
+    canvas.drawCircle(
+      wristPos,
+      10,
+      Paint()..color = const Color(0xCC0B1120),
+    );
+    canvas.drawCircle(
+      wristPos,
+      10,
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.6,
+    );
+    final tp = TextPainter(
+      text: TextSpan(
+        text: sideTag,
+        style: TextStyle(
+          color: color,
+          fontSize: 10.5,
+          fontWeight: FontWeight.w900,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    tp.paint(canvas, wristPos - Offset(tp.width * 0.5, tp.height * 0.5));
   }
 
   @override

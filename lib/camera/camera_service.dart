@@ -13,6 +13,7 @@ class CameraService {
       EventChannel('com.signia/holistic_stream');
 
   Stream<HolisticFrame>? _frameStream;
+  final HandIdentityTracker _handTracker = HandIdentityTracker();
 
   Future<bool> hasCameraPermission() async {
     final granted =
@@ -53,7 +54,9 @@ class CameraService {
     _frameStream ??= _holisticChannel
         .receiveBroadcastStream()
         .where((event) => event is Map)
-        .map((event) => HolisticFrame.fromPlatformMap(event as Map));
-    return _frameStream!.map(HandIdentityTracker().update);
+        .map((event) => HolisticFrame.fromPlatformMap(event as Map))
+        .map(_handTracker.update)
+        .asBroadcastStream();
+    return _frameStream!;
   }
 }

@@ -401,7 +401,58 @@ class CameraHolisticController(
         var rightHandList = result?.rightHandLandmarks().orEmpty()
 
         // HandLandmarker assumes mirrored selfies. CameraX analysis is unmirrored.
-        // Prefer a visible pose wrist and never count the same hand twice.
+        // Use pose wrists/elbows, real body midline, handedness confidence, and
+        // palm-scaled deduplication so one hand is never duplicated or misassigned.
+        val bodyCenterX = when {
+            poseList.size > 12 &&
+                poseList[11].visibility().orElse(0f) > 0.40f &&
+                poseList[12].visibility().orElse(0f) > 0.40f ->
+                (poseList[11].x() + poseList[12].x()) * 0.5f
+            faceList.size > 1 -> faceList[1].x()
+            poseList.isNotEmpty() && poseList[0].visibility().orElse(0f) > 0.40f ->
+                poseList[0].x()
+            else -> 0.5f
+        }
+        val aspect = inputImage.width.toFloat() / inputImage.height.coerceAtLeast(1).toFloat()
+        fun dist2(a: NormalizedLandmark, b: NormalizedLandmark): Float {
+            val dx = (a.x() - b.x()) * aspect
+            val dy = a.y() - b.y()
+            return dx * dx + dy * dy
+        }
+        fun palmSize(hand: List<NormalizedLandmark>): Float {
+            if (hand.size < 18) return 0.08f
+            return kotlin.math.sqrt(dist2(hand[0], hand[9])).coerceAtLeast(0.03f)
+        }
+        fun samePhysicalHand(a: List<NormalizedLandmark>, b: List<NormalizedLandmark>): Boolean {
+            if (a.size < 21 || b.size < 21) return false
+            val avgPalm = (palmSize(a) + palmSize(b)) * 0.5f
+            val tol = (avgPalm * 0.45f).coerceIn(0.025f, 0.095f)
+            val tol2 = tol * tol
+            if (dist2(a[0], b[0]) > tol2) return false
+            var matchingKnuckles = 0
+            for (k in intArrayOf(5, 9, 17)) {
+                if (dist2(a[k], b[k]) <= tol2) matchingKnuckles++
+            }
+            return matchingKnuckles >= 2
+        }
+
+        // Guard against HolisticLandmarker duplicating the exact same hand into both slots.
+        if (leftHandList.size >= 21 && rightHandList.size >= 21 &&
+            samePhysicalHand(leftHandList, rightHandList)
+        ) {
+            val wrist = leftHandList[0]
+            val dl = poseList.getOrNull(15)?.takeIf { it.visibility().orElse(0f) > 0.40f }
+                ?.let { dist2(it, wrist) } ?: Float.MAX_VALUE
+            val dr = poseList.getOrNull(16)?.takeIf { it.visibility().orElse(0f) > 0.40f }
+                ?.let { dist2(it, wrist) } ?: Float.MAX_VALUE
+            val keepLeft = when {
+                dl < dr * 0.8f -> true
+                dr < dl * 0.8f -> false
+                else -> wrist.x() > bodyCenterX
+            }
+            if (keepLeft) rightHandList = emptyList() else leftHandList = emptyList()
+        }
+
         val fb = fallbackHandLandmarker
         val missingBoth = leftHandList.isEmpty() && rightHandList.isEmpty()
         fun raised(index: Int) = poseList.getOrNull(index)?.let {
@@ -424,33 +475,46 @@ class CameraHolisticController(
                 val handRes = fb.detectForVideo(inputImage, timestampMs)
                 for ((i, hand) in handRes.landmarks().withIndex()) {
                     val wrist = hand.firstOrNull() ?: continue
-                    fun distance(p: NormalizedLandmark): Float {
-                        val dx = (p.x() - wrist.x()) * inputImage.width / inputImage.height
-                        val dy = p.y() - wrist.y()
-                        return dx * dx + dy * dy
+                    if (samePhysicalHand(leftHandList, hand) ||
+                        samePhysicalHand(rightHandList, hand)
+                    ) continue
+
+                    fun jointDistance2(index: Int, minVis: Float) = poseList.getOrNull(index)
+                        ?.takeIf { it.visibility().orElse(0f) > minVis }
+                        ?.let { dist2(it, wrist) } ?: Float.MAX_VALUE
+
+                    val palm = palmSize(hand)
+                    val maxWrist = (palm * 1.45f).coerceIn(0.11f, 0.24f)
+                    val maxWrist2 = maxWrist * maxWrist
+                    val dl = jointDistance2(15, 0.40f)
+                    val dr = jointDistance2(16, 0.40f)
+                    val el = jointDistance2(13, 0.45f)
+                    val er = jointDistance2(14, 0.45f)
+
+                    val cat = handRes.handedness().getOrNull(i)?.firstOrNull()
+                    val label = cat?.categoryName()
+                    val score = cat?.score() ?: 0f
+                    val labelSaysLeft = when (label) {
+                        "Right" -> true
+                        "Left" -> false
+                        else -> null
                     }
-                    // Wrists can touch during two-hand signs. Compare knuckles too.
-                    if (listOf(leftHandList, rightHandList).any { existing ->
-                            existing.size >= 21 && hand.size >= 21 &&
-                                distance(existing[0]) < 0.0025f &&
-                                listOf(5, 9, 17).all { k ->
-                                    val x = (existing[k].x() - hand[k].x()) * inputImage.width / inputImage.height
-                                    val y = existing[k].y() - hand[k].y()
-                                    x * x + y * y < 0.0016f
-                                }
-                        }) continue
-                    fun wristDistance(index: Int) = poseList.getOrNull(index)
-                        ?.takeIf { it.visibility().orElse(1f) > 0.4f }
-                        ?.let { distance(it) } ?: Float.MAX_VALUE
-                    val dl = wristDistance(15)
-                    val dr = wristDistance(16)
-                    val label = handRes.handedness().getOrNull(i)?.firstOrNull()?.categoryName()
+                    val sideSaysLeft = wrist.x() > bodyCenterX
+
                     val isLeft = when {
-                        dl < 0.0144f && dl < dr * 0.7f -> true
-                        dr < 0.0144f && dr < dl * 0.7f -> false
-                        label == "Right" -> true
-                        label == "Left" -> false
-                        else -> wrist.x() > 0.5f
+                        // 1. Direct pose wrist match
+                        dl < maxWrist2 && dl < dr * 0.72f -> true
+                        dr < maxWrist2 && dr < dl * 0.72f -> false
+                        // 2. High-confidence HandLandmarker handedness classifier
+                        labelSaysLeft != null && score >= 0.72f -> labelSaysLeft
+                        // 3. Visible pose elbow proximity (close-up arms)
+                        el < 0.12f && el < er * 0.65f -> true
+                        er < 0.12f && er < el * 0.65f -> false
+                        // 4. Medium-confidence handedness if it agrees with body side
+                        labelSaysLeft != null && score >= 0.58f && labelSaysLeft == sideSaysLeft ->
+                            labelSaysLeft
+                        // 5. Anatomical side relative to real face/shoulder midline
+                        else -> sideSaysLeft
                     }
                     if (isLeft && leftHandList.isEmpty()) leftHandList = hand
                     else if (!isLeft && rightHandList.isEmpty()) rightHandList = hand

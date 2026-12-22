@@ -89,4 +89,27 @@ void main() {
       pose.rightTempleContact,
     );
   });
+
+  test('self-corrects after a noisy mislabeled entry frame instead of locking forever', () {
+    final tracker = HandIdentityTracker();
+    // Frame 0: noisy entry frame puts right hand into left slot
+    tracker.update(frame(0, hand(0.30, false), []));
+    // Frames 1..4: detector consistently reports it as rightHand
+    HolisticFrame latest = frame(0, [], []);
+    for (int i = 1; i <= 4; i++) {
+      latest = tracker.update(frame(i * 50, [], hand(0.30 + i * 0.005, false)));
+    }
+    expect(latest.hasRightHand, isTrue);
+    expect(latest.hasLeftHand, isFalse);
+  });
+
+  test('switching from right hand to opposite left hand quickly does not confuse them', () {
+    final tracker = HandIdentityTracker();
+    final f0 = tracker.update(frame(0, [], hand(0.25, false)));
+    expect(f0.hasRightHand, isTrue);
+    // 120 ms later, right hand disappears and left hand appears on the opposite side (x=0.76)
+    final f1 = tracker.update(frame(120, hand(0.76, true), []));
+    expect(f1.hasLeftHand, isTrue);
+    expect(f1.hasRightHand, isFalse);
+  });
 }
