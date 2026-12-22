@@ -702,9 +702,10 @@
         const abLenSq = Math.max(ab.lengthSq(), 1e-6);
         const t = Math.max(0.0, Math.min(1.0, p.clone().sub(a).dot(ab) / abLenSq));
         const closest = a.clone().addScaledVector(ab, t);
-        // Chest is slightly wider in X and deeper in Z than waist
-        const torsoRx = (0.125 + 0.032 * t) + marginRadius;
-        const torsoRz = (0.105 + 0.028 * t) + marginRadius;
+        // Tight anatomical chest/waist capsule so chest-contact signs (Yo, Por favor, Sentir)
+        // actually touch the chest cleanly without an invisible 5cm air gap!
+        const torsoRx = (0.112 + 0.024 * t) + marginRadius * 0.7;
+        const torsoRz = (0.088 + 0.020 * t) + marginRadius * 0.7;
         const dx = p.x - closest.x;
         const dz = p.z - closest.z;
         const nx = dx / torsoRx;
@@ -731,10 +732,10 @@
         clav.updateMatrixWorld(true);
         return;
       }
-      // Real human scapulohumeral rhythm: raising or crossing the arm elevates & protracts the clavicle
-      const elev = Math.max(0, Math.min(1.0, (targetWrist.y - (avatarShoulderMid.y - 0.08)) / (avatarShoulderWidth * 1.1)));
-      const cross = Math.max(0, Math.min(1.0, (sideSign * (avatarShoulderMid.x + sideSign * avatarShoulderWidth * 0.5 - targetWrist.x)) / (avatarShoulderWidth * 1.1)));
-      const forward = Math.max(0, Math.min(1.0, (targetWrist.z - avatarShoulderMid.z) / 0.35));
+      // Real human scapulohumeral rhythm anchored to live moving shoulders
+      const elev = Math.max(0, Math.min(1.0, (targetWrist.y - (liveShoulderMid.y - 0.08)) / (avatarShoulderWidth * 1.1)));
+      const cross = Math.max(0, Math.min(1.0, (sideSign * (liveShoulderMid.x + sideSign * avatarShoulderWidth * 0.5 - targetWrist.x)) / (avatarShoulderWidth * 1.1)));
+      const forward = Math.max(0, Math.min(1.0, (targetWrist.z - liveShoulderMid.z) / 0.35));
 
       // Subtle clavicle elevation (+Z for left, -Z for right) & protraction (+Y for left, -Y for right)
       _qDelta.setFromEuler(_euler.set(
@@ -1146,7 +1147,7 @@
         const pL = toAvatarWorldPos(mirrorMode ? rwAdj : lwAdj, mirrorMode);
         const pR = toAvatarWorldPos(mirrorMode ? lwAdj : rwAdj, mirrorMode);
         const sep = pL.distanceTo(pR);
-        const minHandSep = 0.072; // 7.2 cm natural palm-to-palm clearance
+        const minHandSep = 0.042; // 4.2 cm natural palm-on-palm contact thickness without clipping
         if (sep < minHandSep && sep > 1e-4) {
           const push = (minHandSep - sep) * 0.5 / Math.max(avatarShoulderWidth, 0.22);
           const dx = (lwAdj[0] - rwAdj[0]) / (sep / avatarShoulderWidth + 1e-4);
