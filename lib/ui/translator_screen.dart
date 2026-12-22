@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 
 import '../camera/camera_service.dart';
 import '../camera/holistic_frame.dart';
+import '../ml/avatar_pose_3d.dart';
+import '../ml/fingerspelling_engine.dart';
 import '../ml/prototype_store.dart';
 import '../ml/realtime_sign_recognizer.dart';
 import '../ml/rnm_grammar_detector.dart';
@@ -15,13 +17,15 @@ import '../ml/sign_decision_engine.dart';
 import '../ml/sign_vocabulary.dart';
 import '../ml/tflite_backend.dart';
 import '../speech/lsc_spanish_normalizer.dart';
+import '../speech/offline_stt_service.dart';
 import '../speech/offline_tts_service.dart';
+import '../speech/spanish_to_lsc_translator.dart';
 import 'avatar_confirm_sheet.dart';
 import 'capture_screen.dart';
 import 'conversation_screen.dart';
 import 'holistic_overlay_painter.dart';
+import 'humanoid_avatar_3d.dart';
 import 'personal_calibration_screen.dart';
-import 'phrase_bar.dart';
 import 'sign_guide_sheet.dart';
 import 'spanish_to_lsc_sheet.dart';
 
@@ -85,9 +89,17 @@ class _TranslatorScreenState extends State<TranslatorScreen>
   late final bool _ownsServices;
 
   final TextEditingController _phraseController = TextEditingController();
+  final OfflineSttService _sttService = OfflineSttService();
   final RnmGrammarDetector _rnmDetector = RnmGrammarDetector();
   RnmCue _activeRnmCue = RnmCue.neutral;
   int _lastRnmActiveMs = -100000;
+
+  // Live 3D Avatar overlay mode: 0 = hidden, 1 = floating PiP, 2 = expanded
+  int _avatarMode = 1;
+  bool _isListeningVoice = false;
+  AvatarClip3D? _voiceReplyClip;
+  String _voiceReplyText = '';
+  Timer? _voiceReplyTimer;
 
   SignVocabulary _vocabulary = SignVocabulary.fallbackDefault;
   SignContextPreset _activeContext = SignContextPreset.defaults.first;
@@ -260,6 +272,8 @@ class _TranslatorScreenState extends State<TranslatorScreen>
 
   @override
   void dispose() {
+    _voiceReplyTimer?.cancel();
+    _sttService.stop();
     _detachFrameStream();
     if (_ownsServices) {
       WidgetsBinding.instance.removeObserver(this);
@@ -269,6 +283,188 @@ class _TranslatorScreenState extends State<TranslatorScreen>
     }
     _phraseController.dispose();
     super.dispose();
+  }
+
+  Future<void> _handleVoiceListen() async {
+    if (_isListeningVoice) {
+      await _sttService.stop();
+      if (mounted) setState(() => _isListeningVoice = false);
+      return;
+    }
+
+    if (defaultTargetPlatform != TargetPlatform.android) {
+      _openSpanishToLscSheet();
+      return;
+    }
+
+    var granted = await _sttService.hasAudioPermission();
+    if (!granted) {
+      granted = await _sttService.requestAudioPermission();
+    }
+    if (!granted || !mounted) return;
+
+    setState(() => _isListeningVoice = true);
+    try {
+      final spoken = await _sttService.listenOnce();
+      if (!mounted) return;
+      setState(() => _isListeningVoice = false);
+      if (spoken != null && spoken.trim().isNotEmpty) {
+        _playVoiceReplyInLsc(spoken.trim());
+      }
+    } catch (_) {
+      if (mounted) setState(() => _isListeningVoice = false);
+    }
+  }
+
+  void _playVoiceReplyInLsc(String text) {
+    final customLabels =
+        _selfLearningEngine.prototypeStore.all.map((p) => p.label);
+    final res = SpanishToLscTranslator.translate(
+      text,
+      vocabulary: _vocabulary,
+      learnedPhrases: _selfLearningEngine.learnedPhrases,
+      customLabels: customLabels,
+    );
+    final clips = <AvatarClip3D>[];
+    for (final tok in res.tokens) {
+      if (tok.isFingerspelled) {
+        clips.add(FingerspellingEngine.buildWordClip(tok.text));
+      } else {
+        final refs = _selfLearningEngine.referenceClipsFor(tok.text);
+        clips.add(refs.length > 1 ? refs.last : refs.first);
+      }
+    }
+    if (clips.isEmpty) return;
+    final stitched = AvatarClip3D.concatenate(
+      clips,
+      label: text,
+      sourceTag: 'Respuesta en LSC',
+    );
+    _voiceReplyTimer?.cancel();
+    setState(() {
+      _voiceReplyClip = stitched;
+      _voiceReplyText = text;
+      _avatarMode = 2; // Expand avatar so the LSC sign reply is crystal clear
+    });
+    _voiceReplyTimer = Timer(
+      Duration(milliseconds: stitched.durationMs + 1400),
+      () {
+        if (!mounted) return;
+        setState(() {
+          _voiceReplyClip = null;
+          _voiceReplyText = '';
+          _avatarMode = 1; // Return smoothly to live-following PiP
+        });
+      },
+    );
+  }
+
+  void _openMoreOptionsSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) {
+        return SafeArea(
+          child: ListView(
+            shrinkWrap: true,
+            padding: const EdgeInsets.fromLTRB(8, 0, 8, 16),
+            children: [
+              ListTile(
+                leading: const Icon(Icons.auto_fix_high_rounded),
+                title: const Text('Enseñar mi estilo a la muñeca'),
+                subtitle: const Text('Calibración personal y autoaprendizaje'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _openCalibration();
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.forum_outlined),
+                title: const Text('Modo Conversación (Voz ↔ Señas)'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _openConversationScreen();
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.translate_rounded),
+                title: const Text('Escribir texto → Muñeco 3D LSC'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _openSpanishToLscSheet();
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.tune_rounded),
+                title: Text('Contexto: ${_activeContext.name}'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _openContextSheet();
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.layers_rounded),
+                title: const Text('Capas visuales y ajustes de lectura'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _openLayersSheet();
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.menu_book_rounded),
+                title: const Text('Guía de señas LSC'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _openGuideSheet();
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.history_rounded),
+                title: const Text('Historial de sesión'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _openHistorySheet();
+                },
+              ),
+              ListTile(
+                leading: Icon(
+                  widget.themeMode == ThemeMode.dark
+                      ? Icons.light_mode_rounded
+                      : Icons.dark_mode_rounded,
+                ),
+                title: Text(
+                  widget.themeMode == ThemeMode.dark
+                      ? 'Cambiar a tema claro'
+                      : 'Cambiar a tema oscuro',
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  widget.onToggleTheme();
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.analytics_outlined),
+                title: Text(_showDiagnostics
+                    ? 'Ocultar diagnóstico técnico'
+                    : 'Mostrar diagnóstico técnico'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  setState(() => _showDiagnostics = !_showDiagnostics);
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.dataset_outlined),
+                title: const Text('Modo captura (desarrollo)'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _openCaptureModeProtected();
+                },
+              ),
+            ],
+          ),
+        );
+      },
+    );
   }
 
   Future<void> _onHolisticFrame(HolisticFrame frame) async {
@@ -408,39 +604,6 @@ class _TranslatorScreenState extends State<TranslatorScreen>
         if (_sessionHistory.length > 25) _sessionHistory.removeLast();
       });
     }
-  }
-
-  void _repeatLastWord() {
-    if (_phraseWords.isNotEmpty) {
-      _ttsService.speak(_phraseWords.last, flush: true, ignoreMute: true);
-    } else if (_lastRecognizedWord.isNotEmpty) {
-      _ttsService.speak(_lastRecognizedWord, flush: true, ignoreMute: true);
-    } else if (_committedPrefixText.isNotEmpty) {
-      final parts = _committedPrefixText.split(RegExp(r'\s+'));
-      if (parts.isNotEmpty) {
-        _ttsService.speak(parts.last, flush: true, ignoreMute: true);
-      }
-    }
-  }
-
-  void _deleteLastWord() {
-    if (_phraseWords.isEmpty && _committedPrefixText.isEmpty) return;
-    setState(() {
-      if (_phraseWords.isNotEmpty) {
-        _phraseWords.removeLast();
-        if (_phraseWords.isEmpty) {
-          _activeRnmCue = RnmCue.neutral;
-          _rnmDetector.reset();
-        }
-      } else {
-        final tokens = _committedPrefixText.split(RegExp(r'\s+'));
-        if (tokens.isNotEmpty) {
-          tokens.removeLast();
-          _committedPrefixText = tokens.join(' ');
-        }
-      }
-      _syncPhraseController();
-    });
   }
 
   void _clearPhrase() {
@@ -840,382 +1003,366 @@ class _TranslatorScreenState extends State<TranslatorScreen>
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final phase = _snapshot?.phase ?? RecognizerPhase.waiting;
-    final confidence = _snapshot?.confidence ?? 0.0;
     final framing = _latestFrame?.evaluateFraming();
+    final phraseText = _phraseController.text.trim();
+    final hasSuggestions = !_hideCurrentSuggestions &&
+        (_snapshot?.suggestions.isNotEmpty ?? false);
+    final isReplyingInLsc = _voiceReplyClip != null;
+    final liveAvatarPose = (!isReplyingInLsc && _latestFrame != null)
+        ? AvatarPose3D.fromHolisticFrame(_latestFrame!)
+        : null;
+
+    final String statusLabel;
+    final Color statusColor;
+    if (_isListeningVoice) {
+      statusLabel = 'Escuchando voz...';
+      statusColor = Colors.redAccent;
+    } else if (isReplyingInLsc) {
+      statusLabel = 'Respondiendo en señas';
+      statusColor = scheme.primary;
+    } else if (!_isModelReady) {
+      statusLabel = 'Cargando modelo...';
+      statusColor = Colors.amber;
+    } else if (phase == RecognizerPhase.recognized) {
+      statusLabel = 'Entendido';
+      statusColor = Colors.greenAccent;
+    } else if (phase == RecognizerPhase.reading) {
+      statusLabel = 'Leyendo seña...';
+      statusColor = Colors.cyanAccent;
+    } else {
+      statusLabel = 'Muñeca siguiendo';
+      statusColor = Colors.tealAccent;
+    }
 
     return SafeArea(
-      child: Column(
+      child: Stack(
+        fit: StackFit.expand,
         children: [
-          // Top bar (overflow-safe down to 320 dp narrow viewports)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 8, 8, 6),
-            child: Row(
-              children: [
-                Icon(Icons.sign_language_rounded,
-                    color: scheme.primary, size: 22),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Row(
-                    children: [
-                      Flexible(
-                        child: Text(
-                          'Signia LSC',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style:
-                              Theme.of(context).textTheme.titleMedium?.copyWith(
-                                    fontWeight: FontWeight.w800,
-                                  ),
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      Flexible(
-                        child: InkWell(
-                          borderRadius: BorderRadius.circular(20),
-                          onTap: _openContextSheet,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 8, vertical: 4),
-                            decoration: BoxDecoration(
-                              color: _isModelReady
-                                  ? scheme.primaryContainer
-                                  : scheme.errorContainer,
-                              borderRadius: BorderRadius.circular(20),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Flexible(
-                                  child: Text(
-                                    _isModelReady
-                                        ? _activeContext.name
-                                        : 'SIN MODELO',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .labelSmall
-                                        ?.copyWith(
-                                          fontWeight: FontWeight.w700,
-                                          color: _isModelReady
-                                              ? scheme.onPrimaryContainer
-                                              : scheme.onErrorContainer,
-                                        ),
-                                  ),
-                                ),
-                                if (_isModelReady) ...[
-                                  const SizedBox(width: 2),
-                                  Icon(
-                                    Icons.arrow_drop_down_rounded,
-                                    size: 16,
-                                    color: scheme.onPrimaryContainer,
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
+          // 1. FULL-BLEED LARGE CAMERA VIEWPORT
+          if (_shouldProcessFrames &&
+              _cameraGranted &&
+              defaultTargetPlatform == TargetPlatform.android)
+            const AndroidView(
+              viewType: 'com.signia/camera_preview',
+              creationParamsCodec: StandardMessageCodec(),
+            )
+          else
+            Container(
+              color: scheme.surfaceContainerHighest,
+              alignment: Alignment.center,
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.videocam_off_rounded,
+                      size: 48, color: scheme.outline),
+                  const SizedBox(height: 12),
+                  Text(
+                    _errorMsg ??
+                        'Activa la cámara para que la muñeca siga tus movimientos y traduzca LSC.',
+                    textAlign: TextAlign.center,
+                    style: Theme.of(context).textTheme.bodyLarge,
+                  ),
+                  const SizedBox(height: 14),
+                  FilledButton.icon(
+                    onPressed: widget.onRequestCameraPermission ??
+                        _initCameraStandalone,
+                    icon: const Icon(Icons.camera_alt_rounded),
+                    label: const Text('Activar cámara'),
+                  ),
+                ],
+              ),
+            ),
+
+          // Subtle holistic skeleton overlay
+          IgnorePointer(
+            child: CustomPaint(
+              painter: HolisticOverlayPainter(
+                frame: _latestFrame,
+                layers: _overlayLayers,
+                leftWristTrail: _leftWristTrail,
+                rightWristTrail: _rightWristTrail,
+              ),
+            ),
+          ),
+
+          // Subtle top & bottom gradient scrims for crisp legibility over video
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            height: 88,
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      Colors.black.withValues(alpha: 0.48),
+                      Colors.transparent,
                     ],
                   ),
                 ),
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  constraints:
-                      const BoxConstraints(minWidth: 34, minHeight: 34),
-                  padding: const EdgeInsets.all(6),
-                  tooltip: 'Modo Conversación (Voz ↔ Muñeco 3D)',
-                  onPressed: _openConversationScreen,
-                  icon: const Icon(Icons.forum_outlined, size: 20),
-                ),
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  constraints:
-                      const BoxConstraints(minWidth: 34, minHeight: 34),
-                  padding: const EdgeInsets.all(6),
-                  tooltip: 'Traducir Español → Muñeco 3D LSC',
-                  onPressed: _openSpanishToLscSheet,
-                  icon: const Icon(Icons.swap_horiz_rounded, size: 20),
-                ),
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  constraints:
-                      const BoxConstraints(minWidth: 34, minHeight: 34),
-                  padding: const EdgeInsets.all(6),
-                  tooltip: 'Historial de sesión',
-                  onPressed: _openHistorySheet,
-                  icon: const Icon(Icons.history_rounded, size: 20),
-                ),
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  constraints:
-                      const BoxConstraints(minWidth: 34, minHeight: 34),
-                  padding: const EdgeInsets.all(6),
-                  tooltip: 'Cambiar tema claro/oscuro',
-                  onPressed: widget.onToggleTheme,
-                  icon: Icon(
-                    widget.themeMode == ThemeMode.dark
-                        ? Icons.light_mode_rounded
-                        : Icons.dark_mode_rounded,
-                    size: 20,
+              ),
+            ),
+          ),
+          Positioned(
+            bottom: 0,
+            left: 0,
+            right: 0,
+            height: 190,
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.bottomCenter,
+                    end: Alignment.topCenter,
+                    colors: [
+                      Colors.black.withValues(alpha: 0.68),
+                      Colors.transparent,
+                    ],
                   ),
                 ),
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  constraints:
-                      const BoxConstraints(minWidth: 34, minHeight: 34),
-                  padding: const EdgeInsets.all(6),
-                  tooltip: 'Modo captura (desarrollo)',
-                  onPressed: _openCaptureModeProtected,
-                  icon: const Icon(Icons.dataset_outlined, size: 20),
+              ),
+            ),
+          ),
+
+          // 2. MINIMAL FLOATING TOP BAR (Brand + Live Status + Flip Camera + Menu)
+          Positioned(
+            top: 10,
+            left: 12,
+            right: 12,
+            child: Row(
+              children: [
+                Flexible(
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.52),
+                      borderRadius: BorderRadius.circular(24),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.16),
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            color: statusColor,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 7),
+                        const Text(
+                          'Signia LSC',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            '· $statusLabel',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white70,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                _GlassCircleButton(
+                  icon: Icons.cameraswitch_rounded,
+                  tooltip: 'Cambiar cámara',
+                  onTap: _switchCamera,
+                ),
+                const SizedBox(width: 8),
+                _GlassCircleButton(
+                  icon: Icons.more_vert_rounded,
+                  tooltip: 'Más opciones',
+                  onTap: _openMoreOptionsSheet,
                 ),
               ],
             ),
           ),
 
-          // Immersive camera viewport
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(24),
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    if (_shouldProcessFrames &&
-                        _cameraGranted &&
-                        defaultTargetPlatform == TargetPlatform.android)
-                      const AndroidView(
-                        viewType: 'com.signia/camera_preview',
-                        creationParamsCodec: StandardMessageCodec(),
-                      )
-                    else
-                      Container(
-                        color: scheme.surfaceContainerHighest,
-                        alignment: Alignment.center,
-                        padding: const EdgeInsets.all(16),
-                        child: SingleChildScrollView(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(Icons.videocam_off_rounded,
-                                  size: 40, color: scheme.outline),
-                              const SizedBox(height: 8),
-                              Text(
-                                _errorMsg ??
-                                    'Activa el permiso de cámara para traducir LSC en tiempo real sin conexión.',
-                                textAlign: TextAlign.center,
-                              ),
-                              const SizedBox(height: 10),
-                              FilledButton.icon(
-                                onPressed: widget.onRequestCameraPermission ??
-                                    _initCameraStandalone,
-                                icon: const Icon(Icons.camera_alt_rounded),
-                                label: const Text('Activar cámara'),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-
-                    // Holistic skeleton + motion trail overlay
-                    IgnorePointer(
-                      child: CustomPaint(
-                        painter: HolisticOverlayPainter(
-                          frame: _latestFrame,
-                          layers: _overlayLayers,
-                          leftWristTrail: _leftWristTrail,
-                          rightWristTrail: _rightWristTrail,
-                        ),
-                      ),
+          // 3. FLOATING LIVE 3D HUMANOID AVATAR (follows your movements live OR replies in LSC to voice!)
+          if (_avatarMode > 0)
+            Positioned(
+              top: 62,
+              right: 12,
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 240),
+                curve: Curves.easeOutCubic,
+                width: _avatarMode == 2 ? 236 : 138,
+                height: _avatarMode == 2 ? 304 : 186,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(22),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.34),
+                      blurRadius: 16,
+                      offset: const Offset(0, 6),
                     ),
-
-                    if (_showTtsWarning)
-                      Positioned(
-                        bottom: 12,
-                        right: 12,
-                        child: ActionChip(
-                          avatar: const Icon(Icons.record_voice_over_rounded,
-                              size: 16),
-                          label: const Text('Configurar voz es-CO'),
-                          onPressed: () async {
-                            await _ttsService.openTtsSettings();
-                            if (widget.onDismissTtsWarning != null) {
-                              widget.onDismissTtsWarning!();
-                            } else if (mounted) {
-                              setState(() => _localTtsWarningVisible = false);
-                            }
-                          },
-                        ),
-                      ),
-
-                    // Subtle framing advice banner
-                    if (framing != null && framing.message != null)
-                      Positioned(
-                        top: 12,
-                        left: 16,
-                        right: 16,
-                        child: Center(
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 8,
-                            ),
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.62),
-                              borderRadius: BorderRadius.circular(20),
-                            ),
-                            child: Text(
-                              framing.message!,
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-
-                    // Optional Diagnostic HUD
-                    if (_showDiagnostics)
-                      Positioned(
-                        bottom: 12,
-                        left: 12,
-                        child: _DiagnosticHud(snapshot: _snapshot),
-                      ),
                   ],
                 ),
-              ),
-            ),
-          ),
-
-          // Floating bottom translator panel
-          Container(
-            margin: const EdgeInsets.fromLTRB(12, 10, 12, 8),
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
-            decoration: BoxDecoration(
-              color: scheme.surfaceContainerLow,
-              borderRadius: BorderRadius.circular(24),
-              border: Border.all(
-                color: scheme.outlineVariant.withValues(alpha: 0.6),
-              ),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                // Status + optional RNM indicator + confidence bar
-                Row(
+                child: Stack(
                   children: [
-                    _StatusChip(phase: phase),
-                    if (_activeRnmCue == RnmCue.question ||
-                        _activeRnmCue == RnmCue.negation) ...[
-                      const SizedBox(width: 6),
-                      Container(
+                    HumanoidAvatar3D(
+                      clips: isReplyingInLsc
+                          ? [_voiceReplyClip!]
+                          : _selfLearningEngine.referenceClipsFor(
+                              _lastRecognizedWord.isNotEmpty
+                                  ? _lastRecognizedWord
+                                  : 'Hola',
+                            ),
+                      livePose: liveAvatarPose,
+                      height: _avatarMode == 2 ? 304 : 186,
+                      showControls: false,
+                      compact: true,
+                    ),
+                    // Top-left live pill on avatar
+                    Positioned(
+                      top: 6,
+                      left: 6,
+                      child: Container(
                         padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 3,
-                        ),
+                            horizontal: 7, vertical: 3),
                         decoration: BoxDecoration(
-                          color: scheme.secondaryContainer,
-                          borderRadius: BorderRadius.circular(14),
+                          color: (isReplyingInLsc
+                                  ? scheme.primary
+                                  : Colors.black)
+                              .withValues(alpha: 0.65),
+                          borderRadius: BorderRadius.circular(12),
                         ),
                         child: Text(
-                          _activeRnmCue == RnmCue.question
-                              ? 'RNM: ¿?'
-                              : 'RNM: No',
-                          style: Theme.of(context)
-                              .textTheme
-                              .labelSmall
-                              ?.copyWith(
-                                fontWeight: FontWeight.w700,
-                                color: scheme.onSecondaryContainer,
-                              ),
-                        ),
-                      ),
-                    ],
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(6),
-                        child: LinearProgressIndicator(
-                          value: confidence.clamp(0.0, 1.0),
-                          minHeight: 6,
-                          backgroundColor: scheme.surfaceContainerHighest,
+                          isReplyingInLsc ? 'LSC' : 'En vivo',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                          ),
                         ),
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    Text(
-                      '${(confidence * 100).round()}%',
-                      style: Theme.of(context).textTheme.labelMedium,
+                    // Top-right expand / collapse button
+                    Positioned(
+                      top: 4,
+                      right: 4,
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(14),
+                        onTap: () => setState(
+                          () => _avatarMode = _avatarMode == 2 ? 1 : 2,
+                        ),
+                        child: Container(
+                          padding: const EdgeInsets.all(4),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.45),
+                            shape: BoxShape.circle,
+                          ),
+                          child: Icon(
+                            _avatarMode == 2
+                                ? Icons.close_fullscreen_rounded
+                                : Icons.open_in_full_rounded,
+                            size: 14,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
                     ),
                   ],
                 ),
-                const SizedBox(height: 8),
+              ),
+            ),
 
-                // Large recognized word + 3D Avatar confirmation pill
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        _lastRecognizedWord.isEmpty
-                            ? 'Listo para traducir'
-                            : _lastRecognizedWord,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                              fontWeight: FontWeight.w800,
-                              color: _lastRecognizedWord.isEmpty
-                                  ? scheme.onSurfaceVariant
-                                  : scheme.primary,
-                            ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    ActionChip(
-                      avatar: Icon(Icons.view_in_ar_rounded,
-                          size: 16, color: scheme.primary),
-                      visualDensity: VisualDensity.compact,
-                      label: const Text('Muñeco 3D'),
-                      onPressed: _openAvatarConfirmSheet,
-                    ),
-                  ],
+          // Subtle framing advice banner (left side so it never collides with PiP avatar)
+          if (framing != null && framing.message != null)
+            Positioned(
+              top: 62,
+              left: 12,
+              right: _avatarMode > 0 ? 160 : 12,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.56),
+                  borderRadius: BorderRadius.circular(16),
                 ),
-
-                // "¿Intentaste decir...?" integrates directly into the phrase
-                // and quietly queues the captured variant for later training in Calibrar.
-                if (!_hideCurrentSuggestions &&
-                    (_snapshot?.suggestions.isNotEmpty ?? false)) ...[
-                  const SizedBox(height: 6),
-                  Row(
-                    children: [
-                      Icon(Icons.help_outline_rounded,
-                          size: 14, color: scheme.secondary),
-                      const SizedBox(width: 4),
-                      Text(
-                        '¿Intentaste decir...?',
-                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                              color: scheme.secondary,
-                              fontWeight: FontWeight.w700,
-                            ),
-                      ),
-                    ],
+                child: Text(
+                  framing.message!,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
                   ),
-                  const SizedBox(height: 4),
+                ),
+              ),
+            ),
+
+          if (_showDiagnostics)
+            Positioned(
+              top: 112,
+              left: 12,
+              child: _DiagnosticHud(snapshot: _snapshot),
+            ),
+
+          if (_showTtsWarning)
+            Positioned(
+              top: 62,
+              left: 12,
+              child: ActionChip(
+                avatar: const Icon(Icons.record_voice_over_rounded, size: 15),
+                label: const Text('Activar voz es-CO'),
+                onPressed: () async {
+                  await _ttsService.openTtsSettings();
+                  if (widget.onDismissTtsWarning != null) {
+                    widget.onDismissTtsWarning!();
+                  } else if (mounted) {
+                    setState(() => _localTtsWarningVisible = false);
+                  }
+                },
+              ),
+            ),
+
+          // 4. CLEAN FLOATING BOTTOM DOCK (Caption + 3 primary human buttons)
+          Positioned(
+            bottom: 12,
+            left: 12,
+            right: 12,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // Quick "¿Intentaste decir...?" chips when needed
+                if (hasSuggestions) ...[
                   Wrap(
                     spacing: 8,
+                    runSpacing: 6,
                     children: [
                       for (final sug in _snapshot!.suggestions)
                         ActionChip(
-                          avatar: const Icon(Icons.add_circle_outline_rounded,
-                              size: 15),
-                          visualDensity: VisualDensity.compact,
-                          label: Text(
-                            '${sug.label} (${(sug.probability * 100).round()}%)',
-                          ),
+                          backgroundColor: Colors.black.withValues(alpha: 0.72),
+                          side: BorderSide(
+                              color: Colors.white.withValues(alpha: 0.2)),
+                          labelStyle: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w600),
+                          avatar: const Icon(Icons.auto_awesome_rounded,
+                              size: 14, color: Colors.tealAccent),
+                          label: Text('¿${sug.label}?'),
                           onPressed: () {
                             final rec = _recognizer;
                             final emb = rec?.lastCapturedEmbedding;
@@ -1239,77 +1386,135 @@ class _TranslatorScreenState extends State<TranslatorScreen>
                         ),
                     ],
                   ),
+                  const SizedBox(height: 8),
                 ],
-                const SizedBox(height: 8),
 
-                // Live phrase builder
-                PhraseBar(
-                  controller: _phraseController,
-                  onChanged: _onPhraseManuallyEdited,
-                  onSpeakPhrase: _speakFullPhrase,
-                  onRepeatLast: _repeatLastWord,
-                  onDeleteLast: _deleteLastWord,
-                  onClear: _clearPhrase,
-                  hasWords: _phraseController.text.trim().isNotEmpty,
-                ),
-                const SizedBox(height: 8),
+                // Live translated phrase OR spoken voice reply caption
+                if (phraseText.isNotEmpty || _voiceReplyText.isNotEmpty) ...[
+                  Container(
+                    padding: const EdgeInsets.fromLTRB(16, 10, 8, 10),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.68),
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.16),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (_voiceReplyText.isNotEmpty)
+                                Text(
+                                  'Tu voz → Señas:',
+                                  style: TextStyle(
+                                    color: Colors.tealAccent.shade200,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              Text(
+                                _voiceReplyText.isNotEmpty
+                                    ? _voiceReplyText
+                                    : phraseText,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 17,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        if (phraseText.isNotEmpty) ...[
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            tooltip: 'Confirmar o enseñar a la muñeca',
+                            icon: const Icon(Icons.auto_fix_high_rounded,
+                                color: Colors.tealAccent, size: 20),
+                            onPressed: _openAvatarConfirmSheet,
+                          ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            tooltip: 'Leer en voz alta',
+                            icon: const Icon(Icons.volume_up_rounded,
+                                color: Colors.white, size: 20),
+                            onPressed: _speakFullPhrase,
+                          ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            tooltip: 'Limpiar',
+                            icon: const Icon(Icons.close_rounded,
+                                color: Colors.white70, size: 20),
+                            onPressed: _clearPhrase,
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                ],
 
-                // Quick action bar (equal-flex slots prevent overflow on 320 dp screens)
+                // Clean 3-button floating dock: Hablar (Voice->LSC), Muñeca (PiP/Big/Off), Voz (Mute)
                 Row(
                   children: [
                     Expanded(
-                      child: _QuickActionBtn(
-                        icon: _isMuted
-                            ? Icons.volume_off_rounded
-                            : Icons.volume_up_rounded,
-                        label: _isMuted ? 'Silencio' : 'Voz',
-                        active: !_isMuted,
-                        onTap: () {
-                          setState(() {
-                            _isMuted = !_isMuted;
-                            _ttsService.setMuted(_isMuted);
-                          });
-                        },
+                      flex: 2,
+                      child: FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: _isListeningVoice
+                              ? Colors.redAccent
+                              : scheme.primary,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(28),
+                          ),
+                        ),
+                        onPressed: _handleVoiceListen,
+                        icon: Icon(
+                          _isListeningVoice
+                              ? Icons.stop_rounded
+                              : Icons.mic_rounded,
+                          size: 20,
+                        ),
+                        label: Text(
+                          _isListeningVoice ? 'Escuchando...' : 'Hablar',
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 14.5,
+                          ),
+                        ),
                       ),
                     ),
-                    Expanded(
-                      child: _QuickActionBtn(
-                        icon: Icons.cameraswitch_rounded,
-                        label: 'Cámara',
-                        onTap: _switchCamera,
-                      ),
+                    const SizedBox(width: 10),
+                    _DockPillButton(
+                      icon: Icons.accessibility_new_rounded,
+                      label: _avatarMode == 0
+                          ? 'Muñeca'
+                          : (_avatarMode == 2 ? 'Grande' : 'Activa'),
+                      active: _avatarMode > 0,
+                      onTap: () =>
+                          setState(() => _avatarMode = (_avatarMode + 1) % 3),
                     ),
-                    Expanded(
-                      child: _QuickActionBtn(
-                        icon: Icons.auto_fix_high_rounded,
-                        label: 'Calibrar',
-                        active: !_prototypeStore.isEmpty,
-                        onTap: _openCalibration,
-                      ),
-                    ),
-                    Expanded(
-                      child: _QuickActionBtn(
-                        icon: Icons.layers_rounded,
-                        label: 'Capas',
-                        active: _liveFingerspelling,
-                        onTap: _openLayersSheet,
-                      ),
-                    ),
-                    Expanded(
-                      child: _QuickActionBtn(
-                        icon: Icons.menu_book_rounded,
-                        label: 'Guía',
-                        onTap: _openGuideSheet,
-                      ),
-                    ),
-                    Expanded(
-                      child: _QuickActionBtn(
-                        icon: Icons.analytics_outlined,
-                        label: 'Diag.',
-                        active: _showDiagnostics,
-                        onTap: () =>
-                            setState(() => _showDiagnostics = !_showDiagnostics),
-                      ),
+                    const SizedBox(width: 8),
+                    _DockPillButton(
+                      icon: _isMuted
+                          ? Icons.volume_off_rounded
+                          : Icons.volume_up_rounded,
+                      label: _isMuted ? 'Mudo' : 'Voz',
+                      active: !_isMuted,
+                      onTap: () {
+                        setState(() {
+                          _isMuted = !_isMuted;
+                          _ttsService.setMuted(_isMuted);
+                        });
+                      },
                     ),
                   ],
                 ),
@@ -1322,83 +1527,84 @@ class _TranslatorScreenState extends State<TranslatorScreen>
   }
 }
 
-class _StatusChip extends StatelessWidget {
-  final RecognizerPhase phase;
-
-  const _StatusChip({required this.phase});
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final (label, color) = switch (phase) {
-      RecognizerPhase.waiting => ('Esperando', scheme.outline),
-      RecognizerPhase.reading => ('Leyendo seña', scheme.tertiary),
-      RecognizerPhase.recognized => ('Seña reconocida', scheme.primary),
-    };
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.16),
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 8,
-            height: 8,
-            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-          ),
-          const SizedBox(width: 6),
-          Text(
-            label,
-            style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                  color: color,
-                  fontWeight: FontWeight.w700,
-                ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _QuickActionBtn extends StatelessWidget {
+class _GlassCircleButton extends StatelessWidget {
   final IconData icon;
-  final String label;
-  final bool active;
+  final String tooltip;
   final VoidCallback onTap;
 
-  const _QuickActionBtn({
+  const _GlassCircleButton({
     required this.icon,
-    required this.label,
-    this.active = false,
+    required this.tooltip,
     required this.onTap,
   });
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final fg = active ? scheme.primary : scheme.onSurfaceVariant;
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(24),
+        onTap: onTap,
+        child: Container(
+          width: 40,
+          height: 40,
+          decoration: BoxDecoration(
+            color: Colors.black.withValues(alpha: 0.50),
+            shape: BoxShape.circle,
+            border: Border.all(color: Colors.white.withValues(alpha: 0.16)),
+          ),
+          child: Icon(icon, color: Colors.white, size: 20),
+        ),
+      ),
+    );
+  }
+}
+
+class _DockPillButton extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final bool active;
+  final VoidCallback onTap;
+
+  const _DockPillButton({
+    required this.icon,
+    required this.label,
+    required this.active,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
     return InkWell(
-      borderRadius: BorderRadius.circular(14),
+      borderRadius: BorderRadius.circular(28),
       onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 6),
-        child: Column(
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        decoration: BoxDecoration(
+          color: active
+              ? Colors.white.withValues(alpha: 0.92)
+              : Colors.black.withValues(alpha: 0.56),
+          borderRadius: BorderRadius.circular(28),
+          border: Border.all(
+            color: Colors.white.withValues(alpha: active ? 0.9 : 0.2),
+          ),
+        ),
+        child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, size: 21, color: fg),
-            const SizedBox(height: 2),
+            Icon(
+              icon,
+              size: 19,
+              color: active ? Colors.black87 : Colors.white,
+            ),
+            const SizedBox(width: 6),
             Text(
               label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context)
-                  .textTheme
-                  .labelSmall
-                  ?.copyWith(color: fg, fontWeight: FontWeight.w600),
+              style: TextStyle(
+                color: active ? Colors.black87 : Colors.white,
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+              ),
             ),
           ],
         ),

@@ -57,13 +57,15 @@ class SignDecisionEngine {
   int? _lastEmittedIndex;
   int _lastEmitTimestampMs = -100000;
   bool _sawNeutralDipSinceLastEmit = true;
+  int? _streakIndex;
+  int _streakCount = 0;
 
   SignDecisionEngine({
     required this.vocabulary,
     this.smoothingWindowK = 2,
-    this.emaAlpha = 0.65,
-    this.cooldownMs = 650,
-    this.sameSignRepeatCooldownMs = 1050,
+    this.emaAlpha = 0.58,
+    this.cooldownMs = 900,
+    this.sameSignRepeatCooldownMs = 2600,
   });
 
   void setActiveLabels(Set<String>? labels) {
@@ -79,6 +81,8 @@ class SignDecisionEngine {
     _lastEmittedIndex = null;
     _lastEmitTimestampMs = -100000;
     _sawNeutralDipSinceLastEmit = true;
+    _streakIndex = null;
+    _streakCount = 0;
   }
 
   DecisionOutcome update(
@@ -89,6 +93,8 @@ class SignDecisionEngine {
     if (probabilities.isEmpty || !hasActiveHands) {
       _emaProbs = null;
       _sawNeutralDipSinceLastEmit = true;
+      _streakIndex = null;
+      _streakCount = 0;
       return const DecisionOutcome(
         phase: RecognizerPhase.waiting,
         emittedLabel: null,
@@ -130,16 +136,27 @@ class SignDecisionEngine {
 
     final isNoneBest = best.index == vocabulary.noneIndex;
     final threshold = vocabulary.thresholdAt(best.index);
+    final requiredMargin = vocabulary.minMargin;
 
     if (isNoneBest || best.probability < threshold * 0.85) {
       _sawNeutralDipSinceLastEmit = true;
+      _streakIndex = null;
+      _streakCount = 0;
+    } else if (_streakIndex == best.index) {
+      _streakCount++;
+    } else {
+      _streakIndex = best.index;
+      _streakCount = 1;
     }
 
     final elapsedSinceEmit = timestampMs - _lastEmitTimestampMs;
+    final passesStreak =
+        best.probability >= 0.80 || _streakCount >= smoothingWindowK;
 
     if (!isNoneBest &&
         best.probability >= threshold &&
-        margin >= vocabulary.minMargin) {
+        margin >= requiredMargin &&
+        passesStreak) {
       final isSameAsLast = _lastEmittedIndex == best.index;
       final canEmit = isSameAsLast
           ? (_sawNeutralDipSinceLastEmit && elapsedSinceEmit >= cooldownMs) ||
@@ -151,6 +168,8 @@ class SignDecisionEngine {
         _lastEmitTimestampMs = timestampMs;
         _sawNeutralDipSinceLastEmit = false;
         _emaProbs = null;
+        _streakIndex = null;
+        _streakCount = 0;
         return DecisionOutcome(
           phase: RecognizerPhase.recognized,
           emittedLabel: best.label,

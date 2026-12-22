@@ -7,9 +7,9 @@ void main() {
     await tester.pumpWidget(const SigniaApp());
     await tester.pump();
 
-    // Initial tab: Traducir
+    // Initial tab: Traducir (full-bleed camera + live 3D avatar + voice dock)
     expect(find.text('Signia LSC'), findsOneWidget);
-    expect(find.text('Listo para traducir'), findsOneWidget);
+    expect(find.text('Hablar'), findsOneWidget);
 
     // Switch to Aprender tab
     await tester.tap(find.text('Aprender'));

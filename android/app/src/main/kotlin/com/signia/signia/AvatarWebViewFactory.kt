@@ -49,6 +49,8 @@ private class AvatarWebViewPlatformView(
     private val channel = MethodChannel(messenger, "com.signia/avatar_3d_$viewId")
     private val webView: WebView = WebView(context)
     private var disposed = false
+    @Volatile
+    private var isReady = false
 
     private val initialDark = (params["isDark"] as? Boolean) ?: false
     private val initialMirror = (params["isMirror"] as? Boolean) ?: false
@@ -71,6 +73,7 @@ private class AvatarWebViewPlatformView(
             object {
                 @JavascriptInterface
                 fun onReady() {
+                    isReady = true
                     mainHandler.post {
                         if (disposed) return@post
                         evalJs(
@@ -119,6 +122,10 @@ private class AvatarWebViewPlatformView(
                 return@setMethodCallHandler
             }
             when (call.method) {
+                "pingReady" -> {
+                    result.success(isReady)
+                }
+
                 "setPose" -> {
                     val poseJson = call.argument<String>("poseJson")
                     if (poseJson != null) {

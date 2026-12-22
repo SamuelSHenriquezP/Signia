@@ -23,6 +23,7 @@ class HumanoidAvatar3D extends StatefulWidget {
   final AvatarPose3D? livePose;
   final double height;
   final bool showControls;
+  final bool compact;
   final ValueChanged<AvatarClip3D>? onTrainMachineFromClip;
 
   const HumanoidAvatar3D({
@@ -31,6 +32,7 @@ class HumanoidAvatar3D extends StatefulWidget {
     this.livePose,
     this.height = 230,
     this.showControls = true,
+    this.compact = false,
     this.onTrainMachineFromClip,
   });
 
@@ -112,26 +114,38 @@ class _HumanoidAvatar3DState extends State<HumanoidAvatar3D>
     }
   }
 
+  void _syncInitialVrmState(MethodChannel ch) {
+    if (!mounted || _vrmReady) return;
+    _vrmReady = true;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    _lastSentDark = isDark;
+    ch.invokeMethod('setTheme', {'isDark': isDark});
+    ch.invokeMethod('setMirror', {'isMirror': widget.livePose != null});
+    ch.invokeMethod('setFraming', {'mode': _fullBody ? 'full' : 'upper'});
+    ch.invokeMethod('setOrbit', {'yaw': _orbitYaw, 'pitch': _orbitPitch});
+    final initialPose = widget.livePose ??
+        _activeClip.sampleAtTimeMs(
+          _controller.value * _activeClip.durationMs,
+        );
+    _pushPoseToVrm(initialPose, force: true);
+  }
+
   void _onAvatarViewCreated(int viewId) {
     _avatarChannel?.setMethodCallHandler(null);
+    _vrmReady = false;
     final ch = MethodChannel('com.signia/avatar_3d_$viewId');
     _avatarChannel = ch;
     ch.setMethodCallHandler((call) async {
       if (call.method == 'onReady' && mounted) {
-        _vrmReady = true;
-        final isDark = Theme.of(context).brightness == Brightness.dark;
-        _lastSentDark = isDark;
-        ch.invokeMethod('setTheme', {'isDark': isDark});
-        ch.invokeMethod('setMirror', {'isMirror': widget.livePose != null});
-        ch.invokeMethod('setFraming', {'mode': _fullBody ? 'full' : 'upper'});
-        ch.invokeMethod('setOrbit', {'yaw': _orbitYaw, 'pitch': _orbitPitch});
-        final initialPose = widget.livePose ??
-            _activeClip.sampleAtTimeMs(
-              _controller.value * _activeClip.durationMs,
-            );
-        _pushPoseToVrm(initialPose, force: true);
+        _syncInitialVrmState(ch);
       }
     });
+    // Race-condition guard: if WebView finished loading before handler attached
+    ch.invokeMethod<bool>('pingReady').then((ready) {
+      if (ready == true && mounted) {
+        _syncInitialVrmState(ch);
+      }
+    }).catchError((_) {});
   }
 
   void _onAnimationTick() {
@@ -226,8 +240,9 @@ class _HumanoidAvatar3DState extends State<HumanoidAvatar3D>
         borderRadius: BorderRadius.circular(20),
         child: Column(
           children: [
-            // Dedicated top bar: zero overlap with avatar head or raised hands
-            Container(
+            if (!widget.compact)
+              // Dedicated top bar: zero overlap with avatar head or raised hands
+              Container(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
               decoration: BoxDecoration(
                 color: scheme.surfaceContainerHighest.withValues(alpha: 0.45),
@@ -342,7 +357,7 @@ class _HumanoidAvatar3DState extends State<HumanoidAvatar3D>
             ),
 
             // Dedicated bottom bar: millisecond scrubber + playback controls
-            if (widget.showControls && !isLiveMirror)
+            if (!widget.compact && widget.showControls && !isLiveMirror)
               Container(
                 padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
                 child: Column(

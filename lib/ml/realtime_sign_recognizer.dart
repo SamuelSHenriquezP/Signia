@@ -256,6 +256,19 @@ class RealtimeSignRecognizer {
         final rawList = _window.toList(growable: false);
         final activeList = _trimInactiveLeading(rawList);
 
+        // Motion-energy damping: if hands are completely motionless in frame,
+        // dampen probabilities so idle hands never spam high-prior signs like "Hola",
+        // while still allowing unmistakable high-confidence static signs (>=0.85).
+        double peakWindowMotion = 0.0;
+        for (final f in activeList) {
+          final sp = math.max(
+            f[HolisticConstants.dynamicsOffset + 96],
+            f[HolisticConstants.dynamicsOffset + 97],
+          );
+          if (sp > peakWindowMotion) peakWindowMotion = sp;
+        }
+        final isLowMotion = peakWindowMotion < 0.04 && _practiceTargetLabel == null;
+
         final fullTensor = HolisticFeatureExtractor.resampleSequence(
           activeList,
           targetLength: vocabulary.sequenceLength,
@@ -310,6 +323,16 @@ class RealtimeSignRecognizer {
 
         // Apply user-learned confusion priors (A -> B corrections)
         selfLearningEngine?.applyConfusionPriors(chosenProbs, vocabulary);
+
+        // Dampen non-NINGUNA probabilities when hands are completely still so
+        // idle frames cannot spam medium-confidence signs like "Hola".
+        if (isLowMotion && chosenProbs.length > vocabulary.noneIndex) {
+          for (int i = 0; i < chosenProbs.length; i++) {
+            if (i != vocabulary.noneIndex) {
+              chosenProbs[i] *= 0.80;
+            }
+          }
+        }
 
         // Fuse on-device Few-Shot user prototypes (k-NN + centroid)
         String? customLabelEmitted;
