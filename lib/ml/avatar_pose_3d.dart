@@ -182,12 +182,39 @@ class AvatarPose3D {
         ? norm(frame.pose[16])
         : const Landmark3D(-0.56, 1.05, -0.18);
 
-    final leftHand = frame.hasLeftHand
+    var leftHand = frame.hasLeftHand
         ? normHandAnchored(frame.leftHand, poseLw)
         : const <Landmark3D>[];
-    final rightHand = frame.hasRightHand
+    var rightHand = frame.hasRightHand
         ? normHandAnchored(frame.rightHand, poseRw)
         : const <Landmark3D>[];
+
+    // Ensure each detected hand stays attached to its nearest real body wrist in 2D (X, Y)
+    // so arms NEVER cross-wire if MediaPipe briefly swaps hand labels on front camera.
+    double dist2D(Landmark3D a, Landmark3D b) =>
+        math.sqrt(math.pow(a.x - b.x, 2) + math.pow(a.y - b.y, 2));
+    if (leftHand.isNotEmpty && rightHand.isNotEmpty) {
+      final dSame = dist2D(leftHand[0], poseLw) + dist2D(rightHand[0], poseRw);
+      final dSwap = dist2D(leftHand[0], poseRw) + dist2D(rightHand[0], poseLw);
+      if (dSwap < dSame * 0.85) {
+        final tmpL = normHandAnchored(frame.rightHand, poseLw);
+        final tmpR = normHandAnchored(frame.leftHand, poseRw);
+        leftHand = tmpL;
+        rightHand = tmpR;
+      }
+    } else if (leftHand.isNotEmpty &&
+        frame.pose[15].visibility > 0.35 &&
+        frame.pose[16].visibility > 0.35 &&
+        dist2D(leftHand[0], poseRw) < dist2D(leftHand[0], poseLw) * 0.78) {
+      rightHand = normHandAnchored(frame.leftHand, poseRw);
+      leftHand = const <Landmark3D>[];
+    } else if (rightHand.isNotEmpty &&
+        frame.pose[15].visibility > 0.35 &&
+        frame.pose[16].visibility > 0.35 &&
+        dist2D(rightHand[0], poseLw) < dist2D(rightHand[0], poseRw) * 0.78) {
+      leftHand = normHandAnchored(frame.rightHand, poseLw);
+      rightHand = const <Landmark3D>[];
+    }
 
     // If a hand is NOT visible, relax that arm calmly instead of feeding hallucinated offscreen pose wrists
     final finalLw = leftHand.isNotEmpty

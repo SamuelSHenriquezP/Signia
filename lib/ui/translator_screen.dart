@@ -1415,76 +1415,116 @@ class _TranslatorScreenState extends State<TranslatorScreen>
                   const SizedBox(height: 8),
                 ],
 
-                // Live translated phrase OR spoken voice reply caption
-                if (phraseText.isNotEmpty || _voiceReplyText.isNotEmpty) ...[
-                  Container(
-                    padding: const EdgeInsets.fromLTRB(16, 10, 8, 10),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.68),
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(
-                        color: Colors.white.withValues(alpha: 0.16),
+                // Always-visible frosted glass live translation card (so you ALWAYS see
+                // what signs you are saying, live reading state, or voice reply!)
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(22),
+                  child: BackdropFilter(
+                    filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                    child: Container(
+                      padding: const EdgeInsets.fromLTRB(16, 11, 8, 11),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF0B1120).withValues(alpha: 0.72),
+                        borderRadius: BorderRadius.circular(22),
+                        border: Border.all(
+                          color: (phraseText.isNotEmpty || _voiceReplyText.isNotEmpty)
+                              ? scheme.primary.withValues(alpha: 0.55)
+                              : Colors.white.withValues(alpha: 0.14),
+                        ),
                       ),
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (_voiceReplyText.isNotEmpty)
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 3.5,
+                            height: 28,
+                            margin: const EdgeInsets.only(right: 12),
+                            decoration: BoxDecoration(
+                              color: _voiceReplyText.isNotEmpty
+                                  ? Colors.tealAccent
+                                  : (phraseText.isNotEmpty
+                                      ? scheme.primary
+                                      : Colors.white24),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                          ),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
                                 Text(
-                                  'Tu voz → Señas:',
+                                  _voiceReplyText.isNotEmpty
+                                      ? 'Tu voz → Muñeca LSC'
+                                      : (phraseText.isNotEmpty
+                                          ? 'Traducción en vivo'
+                                          : (phase == RecognizerPhase.reading &&
+                                                  (_snapshot?.top3.isNotEmpty ?? false)
+                                              ? 'Leyendo: ${_snapshot!.top3.first.label} (${(_snapshot!.top3.first.probability * 100).round()}%)'
+                                              : 'Texto de tus señas')),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
                                     color: Colors.tealAccent.shade200,
                                     fontSize: 11,
                                     fontWeight: FontWeight.w700,
                                   ),
                                 ),
-                              Text(
-                                _voiceReplyText.isNotEmpty
-                                    ? _voiceReplyText
-                                    : phraseText,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 17,
-                                  fontWeight: FontWeight.w700,
+                                const SizedBox(height: 2),
+                                Text(
+                                  _voiceReplyText.isNotEmpty
+                                      ? _voiceReplyText
+                                      : (phraseText.isNotEmpty
+                                          ? phraseText
+                                          : 'Haz una seña frente a la cámara...'),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: (phraseText.isNotEmpty ||
+                                            _voiceReplyText.isNotEmpty)
+                                        ? Colors.white
+                                        : Colors.white54,
+                                    fontSize: (phraseText.isNotEmpty ||
+                                            _voiceReplyText.isNotEmpty)
+                                        ? 17
+                                        : 14,
+                                    fontWeight: (phraseText.isNotEmpty ||
+                                            _voiceReplyText.isNotEmpty)
+                                        ? FontWeight.w800
+                                        : FontWeight.w500,
+                                  ),
                                 ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
-                        ),
-                        if (phraseText.isNotEmpty) ...[
-                          IconButton(
-                            visualDensity: VisualDensity.compact,
-                            tooltip: 'Confirmar o enseñar a la muñeca',
-                            icon: const Icon(Icons.auto_fix_high_rounded,
-                                color: Colors.tealAccent, size: 20),
-                            onPressed: _openAvatarConfirmSheet,
-                          ),
-                          IconButton(
-                            visualDensity: VisualDensity.compact,
-                            tooltip: 'Leer en voz alta',
-                            icon: const Icon(Icons.volume_up_rounded,
-                                color: Colors.white, size: 20),
-                            onPressed: _speakFullPhrase,
-                          ),
-                          IconButton(
-                            visualDensity: VisualDensity.compact,
-                            tooltip: 'Limpiar',
-                            icon: const Icon(Icons.close_rounded,
-                                color: Colors.white70, size: 20),
-                            onPressed: _clearPhrase,
-                          ),
+                          if (phraseText.isNotEmpty) ...[
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              tooltip: 'Confirmar o enseñar a la muñeca',
+                              icon: const Icon(Icons.auto_fix_high_rounded,
+                                  color: Colors.tealAccent, size: 20),
+                              onPressed: _openAvatarConfirmSheet,
+                            ),
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              tooltip: 'Leer en voz alta',
+                              icon: const Icon(Icons.volume_up_rounded,
+                                  color: Colors.white, size: 20),
+                              onPressed: _speakFullPhrase,
+                            ),
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              tooltip: 'Limpiar',
+                              icon: const Icon(Icons.close_rounded,
+                                  color: Colors.white70, size: 20),
+                              onPressed: _clearPhrase,
+                            ),
+                          ],
                         ],
-                      ],
+                      ),
                     ),
                   ),
-                  const SizedBox(height: 10),
-                ],
+                ),
+                const SizedBox(height: 10),
 
                 // Clean 3-button frosted glass floating dock: Hablar (Voice->LSC), Muñeca, Voz
                 Row(
