@@ -1536,18 +1536,34 @@ class _TranslatorScreenState extends State<TranslatorScreen>
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 Text(
-                                  _voiceReplyText.isNotEmpty
-                                      ? 'Tu voz → Muñeca LSC'
-                                      : (phraseText.isNotEmpty
-                                          ? 'Traducción en vivo'
-                                          : (phase == RecognizerPhase.reading &&
-                                                  (_snapshot?.top3.isNotEmpty ?? false)
-                                              ? 'Leyendo: ${_snapshot!.top3.first.label} (${(_snapshot!.top3.first.probability * 100).round()}%)'
-                                              : 'Texto de tus señas')),
+                                  _errorMsg != null
+                                      ? 'Error modelo: $_errorMsg'
+                                      : (_voiceReplyText.isNotEmpty
+                                          ? 'Tu voz → Muñeca LSC'
+                                          : (phraseText.isNotEmpty
+                                              ? 'Traducción en vivo'
+                                              : ((_snapshot?.top3.isNotEmpty ?? false)
+                                                  ? () {
+                                                      final nonNone = _snapshot!.top3
+                                                          .where((s) => s.label != 'NINGUNA')
+                                                          .toList();
+                                                      if (nonNone.isNotEmpty &&
+                                                          nonNone.first.probability >= 0.12) {
+                                                        return 'Detectando: ${nonNone.first.label} (${(nonNone.first.probability * 100).round()}%)';
+                                                      }
+                                                      return (_latestFrame?.hasAnyHand ?? false)
+                                                          ? 'Manos detectadas · haz una seña'
+                                                          : 'Texto de tus señas';
+                                                    }()
+                                                  : ((_latestFrame?.hasAnyHand ?? false)
+                                                      ? 'Manos detectadas · analizando...'
+                                                      : 'Texto de tus señas')))),
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
-                                    color: Colors.tealAccent.shade200,
+                                    color: _errorMsg != null
+                                        ? Colors.redAccent
+                                        : Colors.tealAccent.shade200,
                                     fontSize: 11,
                                     fontWeight: FontWeight.w700,
                                   ),

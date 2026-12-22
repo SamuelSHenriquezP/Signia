@@ -64,7 +64,7 @@ class SignDecisionEngine {
   SignDecisionEngine({
     required this.vocabulary,
     this.smoothingWindowK = 2,
-    this.emaAlpha = 0.58,
+    this.emaAlpha = 0.78,
     this.cooldownMs = 1100,
     this.sameSignRepeatCooldownMs = 3000,
   });
@@ -160,7 +160,7 @@ class SignDecisionEngine {
 
     final elapsedSinceEmit = timestampMs - _lastEmitTimestampMs;
     final passesStreak =
-        best.probability >= 0.72 || _streakCount >= smoothingWindowK;
+        best.probability >= 0.56 || _streakCount >= smoothingWindowK;
 
     if (!isNoneBest &&
         best.probability >= threshold &&
@@ -201,7 +201,7 @@ class SignDecisionEngine {
     // Build Top-2 quick suggestions for medium-confidence non-NINGUNA candidates
     final suggestions = scored
         .where((s) =>
-            s.index != vocabulary.noneIndex && s.probability >= 0.30)
+            s.index != vocabulary.noneIndex && s.probability >= 0.22)
         .take(2)
         .toList(growable: false);
 

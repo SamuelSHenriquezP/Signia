@@ -32,11 +32,20 @@ class SignTfliteInterpreter(private val context: Context) {
     fun loadModel(flutterAssetKey: String): Map<String, Any> = synchronized(lock) {
         closeInternal()
         val mappedModel = loadMappedAsset(flutterAssetKey)
-        val options = Interpreter.Options().apply {
-            setNumThreads(2)
-            setUseXNNPACK(true)
+        val interp = try {
+            val options = Interpreter.Options().apply {
+                setNumThreads(2)
+                setUseXNNPACK(true)
+            }
+            Interpreter(mappedModel, options)
+        } catch (e: Throwable) {
+            Log.w(TAG, "XNNPACK init fallback to standard CPU: ${e.message}")
+            val fallbackOpts = Interpreter.Options().apply {
+                setNumThreads(2)
+                setUseXNNPACK(false)
+            }
+            Interpreter(mappedModel, fallbackOpts)
         }
-        val interp = Interpreter(mappedModel, options)
         val inShape = interp.getInputTensor(0).shape()
         val outShape = interp.getOutputTensor(0).shape()
 
