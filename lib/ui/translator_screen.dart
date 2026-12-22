@@ -96,7 +96,8 @@ class _TranslatorScreenState extends State<TranslatorScreen>
   int _lastRnmActiveMs = -100000;
 
   // Live 3D Avatar overlay mode: 0 = hidden, 1 = floating PiP, 2 = expanded
-  int _avatarMode = 1;
+  int _avatarMode = 0;
+  int _modeBeforeReply = 0;
   bool _isListeningVoice = false;
   AvatarClip3D? _voiceReplyClip;
   String _voiceReplyText = '';
@@ -107,10 +108,13 @@ class _TranslatorScreenState extends State<TranslatorScreen>
   SignContextPreset _activeContext = SignContextPreset.defaults.first;
   RealtimeSignRecognizer? _recognizer;
   StreamSubscription<HolisticFrame>? _frameSub;
+  Timer? _trackingTimeout;
 
   HolisticFrame? _latestFrame;
   RecognitionSnapshot? _snapshot;
-  OverlayLayerConfig _overlayLayers = const OverlayLayerConfig();
+  OverlayLayerConfig _overlayLayers = const OverlayLayerConfig(
+    showBody: false, showFace: false, showMotionTrail: false,
+  );
 
   bool _localCameraPermissionGranted = false;
   bool _localModelReady = false;
@@ -123,8 +127,17 @@ class _TranslatorScreenState extends State<TranslatorScreen>
   bool _autoReadCompletePhrase = true;
   bool _liveFingerspelling = false;
   bool _frameInFlight = false;
+  bool _hasPendingFrame = false;
+  bool _latestFrameIngested = false;
+  AvatarPose3D? _livePose;
   bool _pausedForModal = false;
-  bool _hideCurrentSuggestions = false;
+  List<ClassScore> _suggestions = const [];
+  Timer? _suggestionTimer;
+  AvatarClip3D? _acceptedClip;
+  List<double>? _acceptedEmbedding;
+  String _prefixBeforeLastClause = '';
+  RnmCue _lastClauseCue = RnmCue.neutral;
+  bool _reviewing = false;
 
   String _lastRecognizedWord = '';
   int _lastAcceptedWordMs = -100000;
@@ -149,6 +162,7 @@ class _TranslatorScreenState extends State<TranslatorScreen>
     _ownsServices = widget.cameraService == null;
     _cameraService = widget.cameraService ?? CameraService();
     _ttsService = widget.ttsService ?? OfflineTtsService();
+    _isMuted = _ttsService.isMuted;
     _tfliteBackend = widget.tfliteBackend ?? AndroidTfliteBackend();
     _prototypeStore = widget.prototypeStore ?? PrototypeStore();
     _selfLearningEngine = widget.selfLearningEngine ??
@@ -177,6 +191,10 @@ class _TranslatorScreenState extends State<TranslatorScreen>
 
   void _resetTransientBuffersOnResume() {
     _recognizer?.reset();
+    _dismissSuggestions();
+    _snapshot = null;
+    _hasPendingFrame = false;
+    _latestFrameIngested = false;
     _rnmDetector.reset();
     _activeRnmCue = RnmCue.neutral;
     _lastRnmActiveMs = -100000;
@@ -185,6 +203,10 @@ class _TranslatorScreenState extends State<TranslatorScreen>
   @override
   void didUpdateWidget(covariant TranslatorScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.cameraPermissionGranted != widget.cameraPermissionGranted ||
+        oldWidget.resumeEpoch != widget.resumeEpoch) {
+      _watchTracking();
+    }
     if (widget.vocabulary != null && widget.vocabulary != _vocabulary) {
       _vocabulary = widget.vocabulary!;
       _rebuildRecognizer();
@@ -264,11 +286,37 @@ class _TranslatorScreenState extends State<TranslatorScreen>
 
   void _attachFrameStream() {
     _frameSub?.cancel();
-    if (defaultTargetPlatform != TargetPlatform.android) return;
-    _frameSub = _cameraService.holisticFrames.listen(_onHolisticFrame);
+    _frameSub = _cameraService.holisticFrames.listen(
+      _onHolisticFrame,
+      onError: (Object error) {
+        _trackingTimeout?.cancel();
+        if (!mounted) return;
+        setState(() {
+          _localStatusError = error is PlatformException
+              ? error.message ?? 'Error de seguimiento'
+              : 'Error de seguimiento';
+        });
+      },
+    );
+    _watchTracking();
+  }
+
+  void _watchTracking() {
+    _trackingTimeout?.cancel();
+    if (!_cameraGranted || !_shouldProcessFrames || _reviewing) return;
+    _trackingTimeout = Timer(const Duration(seconds: 5), () {
+      if (!mounted || !_shouldProcessFrames) return;
+      setState(() {
+        _latestFrame = null;
+        _livePose = null;
+        _snapshot = null;
+        _localStatusError = 'Sin respuesta de la cámara';
+      });
+    });
   }
 
   void _detachFrameStream() {
+    _trackingTimeout?.cancel();
     _frameSub?.cancel();
     _frameSub = null;
   }
@@ -276,6 +324,7 @@ class _TranslatorScreenState extends State<TranslatorScreen>
   @override
   void dispose() {
     _voiceReplyTimer?.cancel();
+    _suggestionTimer?.cancel();
     _sttService.stop();
     _detachFrameStream();
     if (_ownsServices) {
@@ -345,6 +394,7 @@ class _TranslatorScreenState extends State<TranslatorScreen>
     );
     _voiceReplyTimer?.cancel();
     setState(() {
+      if (_voiceReplyClip == null) _modeBeforeReply = _avatarMode;
       _voiceReplyClip = stitched;
       _voiceReplyText = text;
       _avatarMode = 2; // Expand avatar so the LSC sign reply is crystal clear
@@ -358,7 +408,7 @@ class _TranslatorScreenState extends State<TranslatorScreen>
         setState(() {
           _voiceReplyClip = null;
           _voiceReplyText = '';
-          _avatarMode = 1; // Return smoothly to live-following PiP
+          _avatarMode = _modeBeforeReply;
         });
       },
     );
@@ -472,12 +522,33 @@ class _TranslatorScreenState extends State<TranslatorScreen>
     );
   }
 
-  Future<void> _onHolisticFrame(HolisticFrame frame) async {
+  Future<void> _onHolisticFrame(
+    HolisticFrame frame, {
+    bool alreadyIngested = false,
+  }) async {
     final rec = _recognizer;
-    if (rec == null || _frameInFlight || !_shouldProcessFrames) return;
+    if (!mounted || rec == null || !_shouldProcessFrames || _reviewing) return;
+    // Paint immediately. Avoid building the full 3D avatar pose when the avatar
+    // is hidden and no face landmarks need RNM analysis.
+    if (!identical(frame, _latestFrame)) {
+      final needsPose = _avatarMode > 0 || frame.hasFace;
+      setState(() {
+        _latestFrame = frame;
+        _livePose = needsPose ? AvatarPose3D.fromHolisticFrame(frame) : null;
+      });
+    }
+    if (_frameInFlight) {
+      // Keep every intermediate trajectory frame inside the recognizer window
+      // while async TFLite runs so fast signs never lose peak motion frames.
+      rec.ingestFrame(frame);
+      _hasPendingFrame = true;
+      _latestFrameIngested = true;
+      return;
+    }
+    _watchTracking();
     _frameInFlight = true;
     try {
-      final rnmCue = _rnmDetector.updateFromFrame(frame);
+      final rnmCue = _rnmDetector.updateFromFrame(frame, pose: _livePose);
       if (rnmCue != RnmCue.neutral) {
         _activeRnmCue = rnmCue;
         _lastRnmActiveMs = frame.timestampMs;
@@ -486,15 +557,25 @@ class _TranslatorScreenState extends State<TranslatorScreen>
           frame.timestampMs - _lastRnmActiveMs > 2400) {
         _activeRnmCue = RnmCue.neutral;
       }
-      final snap = await rec.processFrame(frame);
-      if (!mounted || !_shouldProcessFrames) return;
+      final snap = await rec.processFrame(
+        frame,
+        alreadyIngested: alreadyIngested,
+      );
+      if (!mounted || !_shouldProcessFrames || _reviewing ||
+          rec != _recognizer) {
+        return;
+      }
 
       final emitted = snap.newlyRecognizedSign;
       if (emitted != null && emitted.isNotEmpty) {
         _onSignRecognized(emitted);
-        _hideCurrentSuggestions = false;
-      } else if (snap.suggestions.isEmpty) {
-        _hideCurrentSuggestions = false;
+        _dismissSuggestions();
+      } else if (snap.suggestions.isNotEmpty) {
+        _suggestions = snap.suggestions;
+        _suggestionTimer?.cancel();
+        _suggestionTimer = Timer(const Duration(seconds: 3), () {
+          if (mounted) setState(_dismissSuggestions);
+        });
       }
       if (snap.autoLearnedVariant) {
         widget.onPendingChanged?.call();
@@ -506,8 +587,7 @@ class _TranslatorScreenState extends State<TranslatorScreen>
       }
 
       setState(() {
-        _localStatusError = null;
-        _latestFrame = frame;
+        if (_isModelReady) _localStatusError = null;
         _snapshot = snap;
         if (frame.hasLeftHand) {
           _leftWristTrail.add(frame.leftHand[0]);
@@ -522,26 +602,61 @@ class _TranslatorScreenState extends State<TranslatorScreen>
           _rightWristTrail.clear();
         }
       });
+    } on PlatformException catch (e) {
+      if (e.code != 'TFLITE_BUSY' && mounted) {
+        setState(() {
+          _localStatusError = 'IA: ${e.message ?? e.code}';
+        });
+      }
     } catch (e) {
       if (mounted) {
         setState(() {
-          _latestFrame = frame;
           _localStatusError = 'IA: $e';
         });
       }
     } finally {
       _frameInFlight = false;
+      final next = _hasPendingFrame ? _latestFrame : null;
+      final nextIngested = _latestFrameIngested;
+      _hasPendingFrame = false;
+      _latestFrameIngested = false;
+      if (next != null && mounted && _shouldProcessFrames) {
+        unawaited(_onHolisticFrame(next, alreadyIngested: nextIngested));
+      }
     }
+  }
+
+  void _dismissSuggestions() {
+    _suggestionTimer?.cancel();
+    _suggestions = const [];
+  }
+
+  String _trackingHint() {
+    final f = _latestFrame;
+    if (!_cameraGranted) return 'Activa la cámara para empezar';
+    if (_errorMsg != null) return 'No se pudo leer la seña';
+    if (f == null) return 'Preparando la cámara…';
+    if (_suggestions.isNotEmpty) return 'Elige una opción o repite la seña';
+    if (!f.hasAnyHand) return 'Levanta una mano para empezar';
+    if (!f.hasPose && !f.hasFace) {
+      return 'Aléjate un poco para mostrar el rostro y los hombros';
+    }
+    return 'Prueba «Hola» con la mano abierta junto a la sien';
   }
 
   void _onSignRecognized(String word) {
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    // Hard anti-repeat guard: never duplicate the exact same sign within 2.8s
+    // Short UI safety debounce only; SignDecisionEngine owns neutral-dip and
+    // repeat-cooldown logic so intentional repeats after lowering hands work.
     if (_lastRecognizedWord.isNotEmpty &&
         word.trim().toLowerCase() == _lastRecognizedWord.trim().toLowerCase() &&
-        nowMs - _lastAcceptedWordMs < 2800) {
+        nowMs - _lastAcceptedWordMs < 400) {
       return;
     }
+    final rec = _recognizer;
+    // Preserve the accepted sample even if a later guess replaces the live clip.
+    _acceptedClip = rec?.lastCapturedClip;
+    _acceptedEmbedding = rec?.lastCapturedEmbedding;
     _lastRecognizedWord = word;
     _lastAcceptedWordMs = nowMs;
     _phraseWords.add(word);
@@ -559,6 +674,8 @@ class _TranslatorScreenState extends State<TranslatorScreen>
     if (_phraseWords.isEmpty) return;
     final clauseText = _composeActiveClauseText();
     _lastClauseGlosses = List<String>.unmodifiable(_phraseWords);
+    _prefixBeforeLastClause = _committedPrefixText;
+    _lastClauseCue = _activeRnmCue;
     _committedPrefixText = _joinClauses(_committedPrefixText, clauseText);
     _phraseWords.clear();
     _activeRnmCue = RnmCue.neutral;
@@ -584,20 +701,26 @@ class _TranslatorScreenState extends State<TranslatorScreen>
     // Store manual text as a finalized Spanish prefix and clear active LSC
     // glosses so subsequent signs normalize cleanly as a new LSC clause!
     _committedPrefixText = rawText.trim();
+    _lastRecognizedWord = '';
+    _lastClauseGlosses = const [];
+    _acceptedClip = null;
+    _acceptedEmbedding = null;
     _phraseWords.clear();
     _activeRnmCue = RnmCue.neutral;
     setState(() {});
   }
 
-  String _composeActiveClauseText() {
-    if (_phraseWords.isEmpty) return '';
+  String _composeActiveClauseText() => _composeGlosses(_phraseWords);
+
+  String _composeGlosses(List<String> words, {RnmCue? cue}) {
+    if (words.isEmpty) return '';
     return _naturalSpanishMode
         ? LscSpanishNormalizer.normalize(
-            _phraseWords,
+            words,
             learnedPhrases: _selfLearningEngine.learnedPhrases,
-            rnmCue: _activeRnmCue,
+            rnmCue: cue ?? _activeRnmCue,
           )
-        : _phraseWords.join(' ');
+        : words.join(' ');
   }
 
   static String _joinClauses(String prefix, String clause) {
@@ -637,6 +760,13 @@ class _TranslatorScreenState extends State<TranslatorScreen>
         _sessionHistory.insert(0, current);
       }
       _committedPrefixText = '';
+      _prefixBeforeLastClause = '';
+      _acceptedClip = null;
+      _acceptedEmbedding = null;
+      _recentTurns.clear();
+      _resetTransientBuffersOnResume();
+      _rebuildRecognizer();
+      _ttsService.stop();
       _phraseWords.clear();
       _lastClauseGlosses = const [];
       _lastRecognizedWord = '';
@@ -653,7 +783,7 @@ class _TranslatorScreenState extends State<TranslatorScreen>
       } else {
         await _cameraService.switchCamera();
       }
-      _recognizer?.reset();
+      _resetTransientBuffersOnResume();
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -839,54 +969,77 @@ class _TranslatorScreenState extends State<TranslatorScreen>
     );
   }
 
-  void _openAvatarConfirmSheet() {
-    final rec = _recognizer;
-    final label = _lastRecognizedWord.isNotEmpty
-        ? _lastRecognizedWord
-        : (rec?.lastCapturedPredictedLabel ?? 'Hola');
+  Future<void> _openAvatarConfirmSheet() async {
+    if (_reviewing || _lastRecognizedWord.isEmpty) return;
+    _reviewing = true;
+    _trackingTimeout?.cancel();
+    _ttsService.stop();
+    final label = _lastRecognizedWord;
     final activeGlosses = _phraseWords.isNotEmpty
         ? List<String>.from(_phraseWords)
         : List<String>.from(_lastClauseGlosses);
-    showModalBottomSheet<void>(
+    await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
       builder: (_) => AvatarConfirmSheet(
         predictedLabel: label,
-        capturedClip: rec?.lastCapturedClip,
-        capturedEmbedding: rec?.lastCapturedEmbedding,
+        capturedClip: _acceptedClip,
+        capturedEmbedding: _acceptedEmbedding,
         currentPhraseGlosses: activeGlosses,
-        currentComposedPhrase: _phraseController.text.trim(),
+        currentComposedPhrase: _phraseWords.isEmpty
+            ? _composeGlosses(activeGlosses, cue: _lastClauseCue)
+            : _composeActiveClauseText(),
         vocabulary: _vocabulary,
         selfLearningEngine: _selfLearningEngine,
         onLearnedChanged: widget.onPendingChanged,
         onLabelCorrected: (actual) {
+          if (!mounted) return;
           setState(() {
             _lastRecognizedWord = actual;
+            final updated = List<String>.of(activeGlosses)..last = actual;
+            _lastClauseGlosses = updated;
             if (_phraseWords.isNotEmpty) {
-              _phraseWords[_phraseWords.length - 1] = actual;
-            } else if (_lastClauseGlosses.isNotEmpty) {
-              final updated = List<String>.from(_lastClauseGlosses);
-              updated[updated.length - 1] = actual;
-              _lastClauseGlosses = updated;
-              _committedPrefixText = '';
-              _phraseWords.addAll(updated);
+              _phraseWords.last = actual;
+              _syncPhraseController();
             } else {
-              _phraseWords.add(actual);
+              _replaceCommittedClause(_composeGlosses(updated, cue: _lastClauseCue));
             }
-            _syncPhraseController();
           });
         },
         onPhraseLearned: (meaning) {
+          if (!mounted) return;
           setState(() {
-            if (_phraseWords.isEmpty && _lastClauseGlosses.isNotEmpty) {
-              _committedPrefixText = meaning;
+            if (_phraseWords.isEmpty) {
+              _replaceCommittedClause(meaning);
+            } else {
+              _syncPhraseController();
             }
-            _syncPhraseController();
           });
         },
       ),
     );
+    if (!mounted) return;
+    setState(() {
+      _reviewing = false;
+      _dismissSuggestions();
+      _rebuildRecognizer();
+      if (_phraseWords.isNotEmpty && _latestFrame != null) {
+        _recognizer?.markPhrasePending(_latestFrame!.timestampMs);
+      }
+    });
+    _watchTracking();
+  }
+
+  void _replaceCommittedClause(String text) {
+    final old = _committedPrefixText;
+    _committedPrefixText = _joinClauses(_prefixBeforeLastClause, text);
+    if (_sessionHistory.isNotEmpty && _sessionHistory.first == old) {
+      _sessionHistory[0] = _committedPrefixText;
+    }
+    final index = _recentTurns.lastIndexWhere((turn) => !turn.fromVoice);
+    if (index >= 0) _recentTurns[index] = (fromVoice: false, text: text);
+    _syncPhraseController();
   }
 
   Future<void> _openConversationScreen() async {
@@ -1028,35 +1181,52 @@ class _TranslatorScreenState extends State<TranslatorScreen>
     final phase = _snapshot?.phase ?? RecognizerPhase.waiting;
     final framing = _latestFrame?.evaluateFraming();
     final phraseText = _phraseController.text.trim();
-    final hasSuggestions = !_hideCurrentSuggestions &&
-        (_snapshot?.suggestions.isNotEmpty ?? false);
+    final hasSuggestions = _suggestions.isNotEmpty && _voiceReplyClip == null;
     final isReplyingInLsc = _voiceReplyClip != null;
     // In live mode, ALWAYS stay in mirror/idle posture (never loop "Hola" when camera has no pose yet!)
     final liveAvatarPose = isReplyingInLsc
         ? null
-        : (_latestFrame != null
-            ? AvatarPose3D.fromHolisticFrame(_latestFrame!)
-            : AvatarPose3D.neutral());
+        : _livePose ?? AvatarPose3D.neutral();
 
     final String statusLabel;
     final Color statusColor;
+    final leftReach = _snapshot?.leftReach ?? 0.0;
+    final rightReach = _snapshot?.rightReach ?? 0.0;
+    final reach = leftReach.abs() > rightReach.abs() ? leftReach : rightReach;
     if (_isListeningVoice) {
       statusLabel = 'Escuchando voz...';
       statusColor = Colors.redAccent;
     } else if (isReplyingInLsc) {
       statusLabel = 'Respondiendo en señas';
       statusColor = scheme.primary;
+    } else if (_errorMsg != null) {
+      statusLabel = 'Revisar captura';
+      statusColor = Colors.redAccent;
     } else if (!_isModelReady) {
       statusLabel = 'Cargando modelo...';
+      statusColor = Colors.amber;
+    } else if (_latestFrame == null) {
+      statusLabel = 'Iniciando cámara';
+      statusColor = Colors.amber;
+    } else if (!_latestFrame!.hasAnyHand) {
+      statusLabel = 'Buscando manos';
       statusColor = Colors.amber;
     } else if (phase == RecognizerPhase.recognized) {
       statusLabel = 'Entendido';
       statusColor = Colors.greenAccent;
+    } else if (reach.abs() >= 0.14) {
+      statusLabel = leftReach * rightReach < 0 &&
+              leftReach.abs() >= 0.14 && rightReach.abs() >= 0.14
+          ? 'Manos en sentidos opuestos'
+          : reach < 0 ? 'Hacia la cámara' : 'Se aleja de la cámara';
+      statusColor = Colors.cyanAccent;
     } else if (phase == RecognizerPhase.reading) {
       statusLabel = 'Leyendo seña...';
       statusColor = Colors.cyanAccent;
     } else {
-      statusLabel = 'Muñeca siguiendo';
+      statusLabel = _latestFrame!.hasLeftHand && _latestFrame!.hasRightHand
+          ? 'Dos manos visibles'
+          : 'Una mano visible';
       statusColor = Colors.tealAccent;
     }
 
@@ -1085,7 +1255,7 @@ class _TranslatorScreenState extends State<TranslatorScreen>
                   const SizedBox(height: 12),
                   Text(
                     _errorMsg ??
-                        'Activa la cámara para que la muñeca siga tus movimientos y traduzca LSC.',
+                        'Activa la cámara para traducir tus señas a texto.',
                     textAlign: TextAlign.center,
                     style: Theme.of(context).textTheme.bodyLarge,
                   ),
@@ -1358,7 +1528,7 @@ class _TranslatorScreenState extends State<TranslatorScreen>
               child: _DiagnosticHud(snapshot: _snapshot),
             ),
 
-          if (_showTtsWarning)
+          if (_showTtsWarning && framing?.message == null && !_showDiagnostics)
             Positioned(
               top: 62,
               left: 12,
@@ -1391,7 +1561,7 @@ class _TranslatorScreenState extends State<TranslatorScreen>
                     spacing: 8,
                     runSpacing: 6,
                     children: [
-                      for (final sug in _snapshot!.suggestions)
+                      for (final sug in _suggestions)
                         ActionChip(
                           backgroundColor: Colors.black.withValues(alpha: 0.72),
                           side: BorderSide(
@@ -1408,8 +1578,14 @@ class _TranslatorScreenState extends State<TranslatorScreen>
                             final clip = rec?.lastCapturedClip;
                             final pred = rec?.lastCapturedPredictedLabel;
                             setState(() {
-                              _hideCurrentSuggestions = true;
+                              _dismissSuggestions();
                               _onSignRecognized(sug.label);
+                              _rebuildRecognizer();
+                              if (_latestFrame?.hasAnyHand == true) {
+                                _recognizer?.markPhrasePending(_latestFrame!.timestampMs);
+                              } else {
+                                _finalizeActiveClauseOnPause();
+                              }
                             });
                             if (emb != null) {
                               _selfLearningEngine
@@ -1429,7 +1605,7 @@ class _TranslatorScreenState extends State<TranslatorScreen>
                 ],
 
                 // Subtle 2-turn floating conversation bubbles (Señas <-> Voz) right over camera
-                if (_recentTurns.isNotEmpty) ...[
+                if (_recentTurns.any((turn) => turn.fromVoice)) ...[
                   Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1521,109 +1697,114 @@ class _TranslatorScreenState extends State<TranslatorScreen>
                               : Colors.white.withValues(alpha: 0.14),
                         ),
                       ),
-                      child: Row(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          Container(
-                            width: 3.5,
-                            height: 28,
-                            margin: const EdgeInsets.only(right: 12),
-                            decoration: BoxDecoration(
-                              color: _voiceReplyText.isNotEmpty
-                                  ? Colors.tealAccent
-                                  : (phraseText.isNotEmpty
-                                      ? scheme.primary
-                                      : Colors.white24),
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                          ),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text(
-                                  _errorMsg != null
-                                      ? 'Error modelo: $_errorMsg'
-                                      : (_voiceReplyText.isNotEmpty
-                                          ? 'Tu voz → Muñeca LSC'
-                                          : (phraseText.isNotEmpty
-                                              ? 'Traducción en vivo'
-                                              : ((_snapshot?.top3.isNotEmpty ?? false)
-                                                  ? () {
-                                                      final nonNone = _snapshot!.top3
-                                                          .where((s) => s.label != 'NINGUNA')
-                                                          .toList();
-                                                      if (nonNone.isNotEmpty &&
-                                                          nonNone.first.probability >= 0.12) {
-                                                        return 'Detectando: ${nonNone.first.label} (${(nonNone.first.probability * 100).round()}%)';
-                                                      }
-                                                      return (_latestFrame?.hasAnyHand ?? false)
-                                                          ? 'Manos detectadas · haz una seña'
-                                                          : 'Texto de tus señas';
-                                                    }()
-                                                  : ((_latestFrame?.hasAnyHand ?? false)
-                                                      ? 'Manos detectadas · analizando...'
-                                                      : 'Texto de tus señas')))),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: _errorMsg != null
-                                        ? Colors.redAccent
-                                        : Colors.tealAccent.shade200,
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  _voiceReplyText.isNotEmpty
-                                      ? _voiceReplyText
+                          Row(
+                            children: [
+                              Container(
+                                width: 3.5,
+                                height: 28,
+                                margin: const EdgeInsets.only(right: 12),
+                                decoration: BoxDecoration(
+                                  color: _voiceReplyText.isNotEmpty
+                                      ? Colors.tealAccent
                                       : (phraseText.isNotEmpty
-                                          ? phraseText
-                                          : 'Haz una seña frente a la cámara...'),
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: (phraseText.isNotEmpty ||
-                                            _voiceReplyText.isNotEmpty)
-                                        ? Colors.white
-                                        : Colors.white54,
-                                    fontSize: (phraseText.isNotEmpty ||
-                                            _voiceReplyText.isNotEmpty)
-                                        ? 17
-                                        : 14,
-                                    fontWeight: (phraseText.isNotEmpty ||
-                                            _voiceReplyText.isNotEmpty)
-                                        ? FontWeight.w800
-                                        : FontWeight.w500,
+                                          ? scheme.primary
+                                          : Colors.white24),
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                              ),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      _errorMsg ?? (_voiceReplyText.isNotEmpty
+                                          ? 'Respuesta en señas'
+                                          : phraseText.isNotEmpty
+                                              ? 'Traducción'
+                                              : 'Señas a texto'),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: _errorMsg != null
+                                            ? Colors.redAccent
+                                            : Colors.tealAccent.shade200,
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    if (phraseText.isEmpty || isReplyingInLsc)
+                                      Text(
+                                        isReplyingInLsc ? _voiceReplyText : _trackingHint(),
+                                        maxLines: 3,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          color: isReplyingInLsc ? Colors.white : Colors.white70,
+                                          fontSize: isReplyingInLsc ? 17 : 14,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                              if (_errorMsg != null && _isModelReady && _cameraGranted)
+                                IconButton(
+                                  tooltip: 'Reiniciar cámara',
+                                  icon: const Icon(Icons.refresh, color: Colors.white),
+                                  onPressed: () async {
+                                    _resetTransientBuffersOnResume();
+                                    _watchTracking();
+                                    await (widget.onRequestCameraPermission ??
+                                        _initCameraStandalone)();
+                                  },
+                                ),
+                              if (phraseText.isNotEmpty && !isReplyingInLsc) ...[
+                                if (_lastRecognizedWord.isNotEmpty)
+                                  TextButton(
+                                    style: TextButton.styleFrom(
+                                      foregroundColor: Colors.tealAccent,
+                                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                                    ),
+                                    onPressed: _openAvatarConfirmSheet,
+                                    child: const Text('Corregir'),
                                   ),
+                                IconButton(
+                                  visualDensity: VisualDensity.compact,
+                                  tooltip: 'Leer en voz alta',
+                                  icon: const Icon(Icons.volume_up_rounded,
+                                      color: Colors.white, size: 20),
+                                  onPressed: _speakFullPhrase,
+                                ),
+                                IconButton(
+                                  visualDensity: VisualDensity.compact,
+                                  tooltip: 'Limpiar',
+                                  icon: const Icon(Icons.close_rounded,
+                                      color: Colors.white70, size: 20),
+                                  onPressed: _clearPhrase,
                                 ),
                               ],
-                            ),
+                            ],
                           ),
-                          if (phraseText.isNotEmpty) ...[
-                            IconButton(
-                              visualDensity: VisualDensity.compact,
-                              tooltip: 'Confirmar o enseñar a la muñeca',
-                              icon: const Icon(Icons.auto_fix_high_rounded,
-                                  color: Colors.tealAccent, size: 20),
-                              onPressed: _openAvatarConfirmSheet,
+                          if (phraseText.isNotEmpty && !isReplyingInLsc)
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(maxHeight: 76),
+                              child: SingleChildScrollView(
+                                reverse: true,
+                                child: Text(
+                                  phraseText,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 17,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                              ),
                             ),
-                            IconButton(
-                              visualDensity: VisualDensity.compact,
-                              tooltip: 'Leer en voz alta',
-                              icon: const Icon(Icons.volume_up_rounded,
-                                  color: Colors.white, size: 20),
-                              onPressed: _speakFullPhrase,
-                            ),
-                            IconButton(
-                              visualDensity: VisualDensity.compact,
-                              tooltip: 'Limpiar',
-                              icon: const Icon(Icons.close_rounded,
-                                  color: Colors.white70, size: 20),
-                              onPressed: _clearPhrase,
-                            ),
-                          ],
                         ],
                       ),
                     ),
@@ -1686,12 +1867,10 @@ class _TranslatorScreenState extends State<TranslatorScreen>
                     const SizedBox(width: 10),
                     _DockPillButton(
                       icon: Icons.accessibility_new_rounded,
-                      label: _avatarMode == 0
-                          ? 'Muñeca'
-                          : (_avatarMode == 2 ? 'Grande' : 'Activa'),
+                      label: 'Muñeca',
                       active: _avatarMode > 0,
                       onTap: () =>
-                          setState(() => _avatarMode = (_avatarMode + 1) % 3),
+                          setState(() => _avatarMode = _avatarMode == 0 ? 1 : 0),
                     ),
                     const SizedBox(width: 8),
                     _DockPillButton(
@@ -1770,7 +1949,7 @@ class _DockPillButton extends StatelessWidget {
       borderRadius: BorderRadius.circular(28),
       onTap: onTap,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
         decoration: BoxDecoration(
           color: active
               ? Colors.white.withValues(alpha: 0.92)

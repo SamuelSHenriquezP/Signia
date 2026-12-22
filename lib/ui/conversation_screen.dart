@@ -94,7 +94,14 @@ class _ConversationScreenState extends State<ConversationScreen> {
   void _attachStream() {
     _sub?.cancel();
     if (defaultTargetPlatform != TargetPlatform.android) return;
-    _sub = widget.cameraService.holisticFrames.listen(_onFrame);
+    _sub = widget.cameraService.holisticFrames.listen(_onFrame,
+        onError: (Object error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Se interrumpió el seguimiento de manos')),
+        );
+      }
+    });
   }
 
   @override

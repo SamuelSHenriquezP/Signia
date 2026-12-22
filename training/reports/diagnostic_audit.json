@@ -1,0 +1,26 @@
+{
+  "dataset": "LSC50+LSC5_heldout_portrait_closeup",
+  "held_out_participants": [
+    "LSC50_S01",
+    "LSC5_M03"
+  ],
+  "test_samples": 360,
+  "num_classes": 54,
+  "model_size_mb": 1.247,
+  "mean_latency_ms": 3.411,
+  "raw_top1_accuracy": 0.9972,
+  "detector_accuracy": 0.9972,
+  "macro_f1": 0.9953,
+  "sign_blank_rate": 0.0,
+  "sign_confusion_rate": 0.0031,
+  "ninguna_fpr": 0.0,
+  "blank_reasons": {},
+  "top_blank_signs": [],
+  "top_confusions": [
+    {
+      "actual": "Mujer",
+      "predicted": "¿Cuándo?",
+      "count": 1
+    }
+  ]
+}

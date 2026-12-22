@@ -70,6 +70,11 @@ class HolisticFrame {
   /// 52 semantic RNM face landmarks (empty if face not detected).
   final List<Landmark3D> face;
 
+  /// Perimeter in mesh order. Separate from the model's 52 semantic points.
+  final List<Landmark3D> faceOval;
+
+  FaceOutline? get outline => FaceOutline.fromFrame(this);
+
   /// Optional full 468 face landmarks (populated only in Capture Mode).
   final List<Landmark3D> faceFull;
 
@@ -86,6 +91,7 @@ class HolisticFrame {
     required this.isFrontCamera,
     required this.pose,
     required this.face,
+    this.faceOval = const [],
     required this.leftHand,
     required this.rightHand,
     this.faceFull = const [],
@@ -130,6 +136,7 @@ class HolisticFrame {
       isFrontCamera: (map['isFrontCamera'] as bool?) ?? true,
       pose: _unpackPose(map['pose']),
       face: _unpackXYZ(map['face']),
+      faceOval: _unpackXYZ(map['faceOval']),
       faceFull: _unpackXYZ(map['faceFull']),
       leftHand: _unpackXYZ(map['leftHand']),
       rightHand: _unpackXYZ(map['rightHand']),
@@ -183,6 +190,51 @@ class HolisticFrame {
       return raw.map((e) => (e as num).toDouble()).toList(growable: false);
     }
     return null;
+  }
+}
+
+/// Image-space measurements. Distances are in face widths, not absolute depth.
+class FaceOutline {
+  final List<Landmark3D> points;
+  final double centerX, eyeY, width, height;
+
+  const FaceOutline._(this.points, this.centerX, this.eyeY, this.width, this.height);
+
+  static FaceOutline? fromFrame(HolisticFrame frame) {
+    if (!frame.hasFace) return null;
+    final f = frame.face;
+    final oval = frame.faceOval;
+    final full = oval.length == 36;
+    final a = full ? oval[8] : f[47];
+    final b = full ? oval[28] : f[46];
+    final width = (a.x - b.x).abs();
+    final height = full ? oval[18].y - oval[0].y : f[45].y - f[44].y;
+    final eyeY = (f[10].y + f[19].y) * 0.5;
+    if (!(width > 0.035 && width < 1.5 && height > 0.055 && height < 1.5) ||
+        !eyeY.isFinite) {
+      return null;
+    }
+    return FaceOutline._(oval, (a.x + b.x) * 0.5, eyeY, width, height);
+  }
+
+  /// Signed horizontal gap at the hand's height. Negative means overlap.
+  double gap(Landmark3D p) {
+    final side = p.x >= centerX ? 1 : -1;
+    double edge = width * 0.5;
+    if (points.length == 36) {
+      double? outer;
+      var a = points.last;
+      for (final b in points) {
+        if ((a.y > p.y) != (b.y > p.y)) {
+          final t = (p.y - a.y) / (b.y - a.y);
+          final reach = (a.x + t * (b.x - a.x) - centerX) * side;
+          if (outer == null || reach > outer) outer = reach;
+        }
+        a = b;
+      }
+      if (outer != null && outer > width * 0.25) edge = outer;
+    }
+    return ((p.x - centerX).abs() - edge) / width;
   }
 }
 

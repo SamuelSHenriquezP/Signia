@@ -39,11 +39,19 @@ class DecisionOutcome {
   });
 }
 
+class _ScaleState {
+  List<double>? emaProbs;
+  int? streakIndex;
+  int streakCount = 0;
+}
+
 /// Peak-sensitive EMA decision engine with:
 /// - Explicit `NINGUNA` background rejection
+/// - Independent per-scale EMA & streak tracking (so fast/medium/full windows
+///   never corrupt each other's smoothing or break consecutive streaks)
 /// - Optional active vocabulary context masking (dramatically reduces 51-way ambiguity)
 /// - Per-class confidence threshold + minimum margin over 2nd best class
-/// - Short cooldown enabling smooth consecutive repetition without duplicates
+/// - Short cross-sign cooldown enabling smooth consecutive multi-sign chaining
 /// - Medium-confidence Top-2 quick suggestions for effortless 1-tap fallback
 class SignDecisionEngine {
   final SignVocabulary vocabulary;
@@ -52,21 +60,19 @@ class SignDecisionEngine {
   final int cooldownMs;
   final int sameSignRepeatCooldownMs;
 
-  List<double>? _emaProbs;
+  final Map<int, _ScaleState> _scales = <int, _ScaleState>{};
   Set<String>? _activeLabelsLower;
   int? _lastEmittedIndex;
   int _lastEmitTimestampMs = -100000;
   bool _sawNeutralDipSinceLastEmit = true;
   int _neutralDipFrames = 0;
-  int? _streakIndex;
-  int _streakCount = 0;
 
   SignDecisionEngine({
     required this.vocabulary,
     this.smoothingWindowK = 2,
     this.emaAlpha = 0.78,
-    this.cooldownMs = 1100,
-    this.sameSignRepeatCooldownMs = 3000,
+    this.cooldownMs = 450,
+    this.sameSignRepeatCooldownMs = 2600,
   });
 
   void setActiveLabels(Set<String>? labels) {
@@ -74,30 +80,27 @@ class SignDecisionEngine {
         ?.map((e) => e.trim().toLowerCase())
         .where((e) => e.isNotEmpty)
         .toSet();
-    _emaProbs = null;
+    _scales.clear();
   }
 
   void reset() {
-    _emaProbs = null;
+    _scales.clear();
     _lastEmittedIndex = null;
     _lastEmitTimestampMs = -100000;
     _sawNeutralDipSinceLastEmit = true;
     _neutralDipFrames = 0;
-    _streakIndex = null;
-    _streakCount = 0;
   }
 
   DecisionOutcome update(
     List<double> probabilities, {
     required int timestampMs,
     required bool hasActiveHands,
+    int scaleKey = 0,
   }) {
     if (probabilities.isEmpty || !hasActiveHands) {
-      _emaProbs = null;
+      _scales.clear();
       _sawNeutralDipSinceLastEmit = true;
       _neutralDipFrames = 4;
-      _streakIndex = null;
-      _streakCount = 0;
       return const DecisionOutcome(
         phase: RecognizerPhase.waiting,
         emittedLabel: null,
@@ -109,12 +112,13 @@ class SignDecisionEngine {
 
     final masked = _applyContextMask(probabilities);
     final nClasses = masked.length;
+    final state = _scales.putIfAbsent(scaleKey, _ScaleState.new);
 
-    // Peak-sensitive Exponential Moving Average (reacts 2x faster than flat K=4)
-    if (_emaProbs == null || _emaProbs!.length != nClasses) {
-      _emaProbs = List<double>.from(masked);
+    // Peak-sensitive Exponential Moving Average isolated per temporal scale
+    if (state.emaProbs == null || state.emaProbs!.length != nClasses) {
+      state.emaProbs = List<double>.from(masked);
     } else {
-      final prev = _emaProbs!;
+      final prev = state.emaProbs!;
       final alpha = emaAlpha.clamp(0.3, 0.95);
       final oneMinus = 1.0 - alpha;
       for (int i = 0; i < nClasses; i++) {
@@ -122,7 +126,7 @@ class SignDecisionEngine {
       }
     }
 
-    final smoothed = _emaProbs!;
+    final smoothed = state.emaProbs!;
     final scored = List<ClassScore>.generate(
       nClasses,
       (i) => ClassScore(
@@ -146,29 +150,31 @@ class SignDecisionEngine {
       if (_neutralDipFrames >= 4) {
         _sawNeutralDipSinceLastEmit = true;
       }
-      _streakIndex = null;
-      _streakCount = 0;
+      state.streakIndex = null;
+      state.streakCount = 0;
     } else {
       _neutralDipFrames = 0;
-      if (_streakIndex == best.index) {
-        _streakCount++;
+      if (state.streakIndex == best.index) {
+        state.streakCount++;
       } else {
-        _streakIndex = best.index;
-        _streakCount = 1;
+        state.streakIndex = best.index;
+        state.streakCount = 1;
       }
     }
 
     final elapsedSinceEmit = timestampMs - _lastEmitTimestampMs;
     final passesStreak =
-        best.probability >= 0.56 || _streakCount >= smoothingWindowK;
+        best.probability >= 0.56 || state.streakCount >= smoothingWindowK;
 
     if (!isNoneBest &&
         best.probability >= threshold &&
         margin >= requiredMargin &&
         passesStreak) {
       final isSameAsLast = _lastEmittedIndex == best.index;
+      final sameSignDipCooldown = math.max(cooldownMs, 750);
       final canEmit = isSameAsLast
-          ? (_sawNeutralDipSinceLastEmit && elapsedSinceEmit >= cooldownMs) ||
+          ? (_sawNeutralDipSinceLastEmit &&
+                  elapsedSinceEmit >= sameSignDipCooldown) ||
               elapsedSinceEmit >= sameSignRepeatCooldownMs
           : elapsedSinceEmit >= cooldownMs;
 
@@ -177,9 +183,7 @@ class SignDecisionEngine {
         _lastEmitTimestampMs = timestampMs;
         _sawNeutralDipSinceLastEmit = false;
         _neutralDipFrames = 0;
-        _emaProbs = null;
-        _streakIndex = null;
-        _streakCount = 0;
+        _scales.clear();
         return DecisionOutcome(
           phase: RecognizerPhase.recognized,
           emittedLabel: best.label,

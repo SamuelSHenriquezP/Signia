@@ -92,6 +92,7 @@ class _SigniaShellState extends State<SigniaShell> with WidgetsBindingObserver {
       _modelReady = false;
       _statusError = 'Modelo offline pendiente: $e';
     }
+    if (mounted) setState(() {});
 
     await LscReferenceClipsStore.loadFromAssets();
     await _prototypeStore.loadFromDisk();
@@ -120,6 +121,9 @@ class _SigniaShellState extends State<SigniaShell> with WidgetsBindingObserver {
       if (!granted) return;
 
       await _cameraService.startCamera(isFrontCamera: _isFrontCamera);
+      if (mounted && _modelReady && _statusError != null) {
+        setState(() => _statusError = null);
+      }
     } catch (e) {
       if (mounted) {
         setState(() => _statusError = 'Error al iniciar cámara: $e');

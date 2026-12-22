@@ -167,6 +167,80 @@ class HolisticFeatureExtractor:
         self._prev_has_left = False
         self._prev_has_right = False
         self._prev_has_face = False
+        self._prev_has_pose = False
+        self._prev_ref_mode = -1
+        self._prev_left_depth: Optional[Tuple[float, Optional[float], int]] = None
+        self._prev_right_depth: Optional[Tuple[float, Optional[float], int]] = None
+
+    @staticmethod
+    def _measure_hand_depth(
+        hand_raw: Optional[np.ndarray],
+        pose_raw: Optional[np.ndarray],
+        face_raw: Optional[np.ndarray],
+        aspect: float,
+        is_left: bool,
+    ) -> Optional[Tuple[float, Optional[float], int]]:
+        if hand_raw is None or len(hand_raw) < 21:
+            return None
+
+        def _d(a: np.ndarray, b: np.ndarray) -> float:
+            dx = (float(a[0]) - float(b[0])) * aspect
+            dy = float(a[1]) - float(b[1])
+            dz = (float(a[2]) - float(b[2])) * aspect
+            return math.sqrt(dx * dx + dy * dy + dz * dz)
+
+        palm = (
+            _d(hand_raw[0], hand_raw[5])
+            + _d(hand_raw[0], hand_raw[9])
+            + _d(hand_raw[0], hand_raw[13])
+            + _d(hand_raw[0], hand_raw[17])
+            + _d(hand_raw[5], hand_raw[17])
+        ) / 5.0
+        if not math.isfinite(palm) or palm < 0.009:
+            return None
+
+        if pose_raw is not None and len(pose_raw) >= 33:
+            a = pose_raw[11]
+            b = pose_raw[12]
+            width = _d(a[:3], b[:3])
+            vis_a = float(a[3]) if len(a) > 3 else 1.0
+            vis_b = float(b[3]) if len(b) > 3 else 1.0
+            if vis_a > 0.45 and vis_b > 0.45 and 0.09 < width < 1.25:
+                w = pose_raw[15 if is_left else 16]
+                vis_w = float(w[3]) if len(w) > 3 else 1.0
+                pres_w = float(w[4]) if len(w) > 4 else 1.0
+                z = (float(w[2]) - 0.5 * (float(a[2]) + float(b[2]))) * aspect / width
+                reliable = (
+                    vis_w > 0.5
+                    and pres_w > 0.5
+                    and math.isfinite(z)
+                    and abs(float(w[0]) - float(hand_raw[0, 0])) * aspect < 0.12
+                    and abs(float(w[1]) - float(hand_raw[0, 1])) < 0.12
+                )
+                return (palm / (width * 0.23), max(-1.8, min(0.35, z)) if reliable else None, 2)
+
+        if face_raw is not None and len(face_raw) >= 52:
+            f_h = float(face_raw[FACE_IDX_CHIN, 1]) - float(face_raw[FACE_IDX_FOREHEAD, 1])
+            if 0.055 < f_h < 1.5:
+                return (palm / (f_h * 0.45), None, 1)
+
+        return (palm / (aspect * 0.14), None, 0)
+
+    @staticmethod
+    def _depth_change(
+        current: Optional[Tuple[float, Optional[float], int]],
+        previous: Optional[Tuple[float, Optional[float], int]],
+    ) -> float:
+        if current is None or previous is None or current[2] != previous[2]:
+            return 0.0
+        by_size = -math.log(max(current[0], EPS) / max(previous[0], EPS))
+        now_z, prev_z = current[1], previous[1]
+        delta = (
+            0.55 * (now_z - prev_z) + 0.45 * by_size
+            if (now_z is not None and prev_z is not None)
+            else by_size
+        )
+        return 0.0 if abs(delta) < 0.015 else max(-0.35, min(0.35, delta))
 
     def _resolve_gap(
         self,
@@ -225,13 +299,66 @@ class HolisticFeatureExtractor:
         has_right = right_iso is not None
         has_face = face_iso is not None
 
-        shoulder_mid = np.zeros(3, dtype=np.float64)
-        shoulder_width = 0.25 * aspect
+        shoulder_mid = np.array([0.5 * aspect, 0.72, 0.0], dtype=np.float64)
+        shoulder_width = 0.34 * aspect
+        ref_mode = 3
         if has_pose:
             l_sh = pose_iso[11, :3]
             r_sh = pose_iso[12, :3]
-            shoulder_mid = 0.5 * (l_sh + r_sh)
-            shoulder_width = max(_dist3(l_sh, r_sh), 0.05)
+            raw_l = frame.pose[11]
+            raw_r = frame.pose[12]
+            vis_l = float(raw_l[3]) if len(raw_l) > 3 else 1.0
+            vis_r = float(raw_r[3]) if len(raw_r) > 3 else 1.0
+            shoulders_reliable = (
+                vis_l > 0.42
+                and vis_r > 0.42
+                and 0.01 < float(raw_l[0]) < 0.99
+                and 0.01 < float(raw_r[0]) < 0.99
+                and 0.05 < float(raw_l[1]) < 0.98
+                and 0.05 < float(raw_r[1]) < 0.98
+            )
+            if shoulders_reliable:
+                ref_mode = 0
+                shoulder_mid = 0.5 * (l_sh + r_sh)
+                shoulder_width = max(_dist3(l_sh, r_sh), 0.05)
+            else:
+                raw_nose = frame.pose[0]
+                vis_nose = float(raw_nose[3]) if len(raw_nose) > 3 else 1.0
+                if vis_nose > 0.35:
+                    ref_mode = 1
+                    nose = pose_iso[0, :3]
+                    est_sw: Optional[float] = None
+                    vis_le = float(frame.pose[7, 3]) if frame.pose.shape[1] > 3 else 1.0
+                    vis_re = float(frame.pose[8, 3]) if frame.pose.shape[1] > 3 else 1.0
+                    if vis_le > 0.35 and vis_re > 0.35:
+                        ear_dist = math.hypot(
+                            float(pose_iso[7, 0] - pose_iso[8, 0]),
+                            float(pose_iso[7, 1] - pose_iso[8, 1]),
+                        )
+                        if ear_dist > 0.03:
+                            est_sw = ear_dist * 3.05
+                    if est_sw is None:
+                        vis_ley = float(frame.pose[2, 3]) if frame.pose.shape[1] > 3 else 1.0
+                        vis_rey = float(frame.pose[5, 3]) if frame.pose.shape[1] > 3 else 1.0
+                        if vis_ley > 0.35 and vis_rey > 0.35:
+                            eye_dist = math.hypot(
+                                float(pose_iso[2, 0] - pose_iso[5, 0]),
+                                float(pose_iso[2, 1] - pose_iso[5, 1]),
+                            )
+                            if eye_dist > 0.02:
+                                est_sw = eye_dist * 5.2
+                    sw = max(0.10, min(1.25, est_sw if est_sw is not None else max(_dist3(l_sh, r_sh), 0.28 * aspect)))
+                    shoulder_width = sw
+                    shoulder_mid = np.array(
+                        [nose[0], nose[1] + sw * 0.56, nose[2] + sw * 0.12],
+                        dtype=np.float64,
+                    )
+                else:
+                    ref_mode = 2
+                    shoulder_mid = 0.5 * (l_sh + r_sh)
+                    shoulder_width = max(_dist3(l_sh, r_sh), 0.08)
+        elif has_left or has_right:
+            shoulder_width = 0.60 * aspect
 
         # Block A: Pose (39)
         if has_pose:
@@ -299,17 +426,46 @@ class HolisticFeatureExtractor:
 
         velocity = np.zeros(KINEMATIC_STATE_DIM, dtype=np.float32)
         accel = np.zeros(KINEMATIC_STATE_DIM, dtype=np.float32)
+        raw_face_52 = (
+            frame.face[FACE_SUBSET_INDICES, :3]
+            if (frame.face is not None and len(frame.face) >= 468)
+            else (frame.face[:52, :3] if (frame.face is not None and len(frame.face) >= 52) else None)
+        )
+        left_depth = self._measure_hand_depth(
+            frame.left_hand, frame.pose, raw_face_52, aspect, True
+        )
+        right_depth = self._measure_hand_depth(
+            frame.right_hand, frame.pose, raw_face_52, aspect, False
+        )
+
         if self._prev_kinematic is not None and self._prev_ts_ms is not None:
             raw_dt = (frame.timestamp_ms - self._prev_ts_ms) / 1000.0
             dt = max(1.0 / 60.0, min(0.20, raw_dt))
+            same_ref = self._prev_ref_mode == ref_mode
+            valid_left = has_left and self._prev_has_left
+            valid_right = has_right and self._prev_has_right
+            valid_pose = has_pose and self._prev_has_pose and same_ref
             valid_mask = self._kinematic_valid_mask(
-                has_left and self._prev_has_left,
-                has_right and self._prev_has_right,
+                valid_left,
+                valid_right,
                 has_face and self._prev_has_face,
-                has_pose,
+                valid_pose,
             )
+            if not same_ref:
+                valid_mask[0:6] = False
             diff = (kinematic - self._prev_kinematic) / dt
             velocity = np.where(valid_mask, np.clip(diff, -15.0, 15.0), 0.0).astype(np.float32)
+            continuous = 0.0 < raw_dt <= 0.35
+            velocity[2] = (
+                max(-15.0, min(15.0, self._depth_change(left_depth, self._prev_left_depth) / max(1.0 / 60.0, raw_dt)))
+                if (continuous and valid_left and left_depth is not None)
+                else 0.0
+            )
+            velocity[5] = (
+                max(-15.0, min(15.0, self._depth_change(right_depth, self._prev_right_depth) / max(1.0 / 60.0, raw_dt)))
+                if (continuous and valid_right and right_depth is not None)
+                else 0.0
+            )
             if self._prev_velocity is not None:
                 vdiff = (velocity - self._prev_velocity) / dt
                 accel = np.where(valid_mask, np.clip(vdiff, -40.0, 40.0), 0.0).astype(np.float32)
@@ -326,6 +482,10 @@ class HolisticFeatureExtractor:
         self._prev_has_left = has_left
         self._prev_has_right = has_right
         self._prev_has_face = has_face
+        self._prev_has_pose = has_pose
+        self._prev_ref_mode = ref_mode
+        self._prev_left_depth = left_depth
+        self._prev_right_depth = right_depth
 
         # Block F: Masks & Visibility (13)
         mptr = MASKS_OFFSET

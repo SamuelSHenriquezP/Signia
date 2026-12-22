@@ -2,7 +2,6 @@ package com.signia.signia
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Matrix
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -35,16 +34,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * Stability-hardened CameraX + MediaPipe HolisticLandmarker (LIVE_STREAM) controller.
- *
- * Key stability guarantees:
- * - Initializes HolisticLandmarker strictly on a background thread (never blocks UI thread)
- * - Uses stable CPU delegate (avoids native GPU SIGABRT crashes with Flutter Impeller/Skia)
- * - Uses compact 240x320 analysis resolution + frame-rate throttling (~16 FPS) to prevent
- *   thermal throttling, GC pauses, and Bitmap OOM crashes
- * - Rebinds PreviewView automatically if PlatformView mounts after startCamera()
- */
+// CameraX drops stale frames while VIDEO inference runs on the single analysis worker.
 class CameraHolisticController(
     private val context: Context,
     private val lifecycleOwner: LifecycleOwner
@@ -55,6 +45,13 @@ class CameraHolisticController(
         private const val MODEL_ASSET = "holistic_landmarker.task"
         private const val HAND_FALLBACK_ASSET = "hand_landmarker.task"
         private const val MIN_FRAME_INTERVAL_MS = 30L // ~33 FPS cap for millisecond-accurate natural motion capture
+
+        // Ordered face oval from the same mesh. Keep it separate from the ML input.
+        private val FACE_OVAL = intArrayOf(
+            10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288,
+            397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136,
+            172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109
+        )
 
         // Exact 52-point semantic RNM Face Mesh subset (shared with Dart and Python).
         val FACE_SUBSET_INDICES = intArrayOf(
@@ -79,7 +76,11 @@ class CameraHolisticController(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
-    private val isProcessing = AtomicBoolean(false)
+    private var consecutiveFailures = 0
+    private var lastFallbackMs = -1000L
+    private var lastRecoveredHandMs = -1000L
+    private var nextBodyProbeMs = 0L
+    private var reusableBitmap: Bitmap? = null
     private val isInitializingLandmarker = AtomicBoolean(false)
     private val isReleased = AtomicBoolean(false)
 
@@ -163,6 +164,7 @@ class CameraHolisticController(
         }
         isFrontCamera = front
         isCameraStarted = true
+        resetTrackingTimers()
 
         // Initialize MediaPipe Holistic asynchronously on background thread (NEVER block UI thread!)
         ensureLandmarkerAsync()
@@ -184,7 +186,17 @@ class CameraHolisticController(
 
     fun switchCamera(onDone: ((Boolean, String?) -> Unit)? = null) {
         isFrontCamera = !isFrontCamera
+        resetTrackingTimers()
         startCamera(isFrontCamera, onDone)
+    }
+
+    private fun resetTrackingTimers() {
+        analysisExecutor.execute {
+            nextBodyProbeMs = 0L
+            lastFallbackMs = -1000L
+            lastRecoveredHandMs = -1000L
+            consecutiveFailures = 0
+        }
     }
 
     fun stopCamera() {
@@ -199,7 +211,7 @@ class CameraHolisticController(
     }
 
     private fun ensureLandmarkerAsync() {
-        if (holisticLandmarker != null || !isInitializingLandmarker.compareAndSet(false, true)) {
+        if ((holisticLandmarker != null && fallbackHandLandmarker != null) || !isInitializingLandmarker.compareAndSet(false, true)) {
             return
         }
         analysisExecutor.execute {
@@ -208,43 +220,40 @@ class CameraHolisticController(
                 return@execute
             }
             try {
-                // CPU delegate is rock-solid across all Android devices and avoids native GPU crashes
-                // when coexisting with Flutter's Impeller/Skia rendering surface.
-                val baseOptions = BaseOptions.builder()
-                    .setModelAssetPath(MODEL_ASSET)
-                    .setDelegate(Delegate.CPU)
-                    .build()
+                if (holisticLandmarker == null) try {
+                    // CPU delegate is rock-solid across all Android devices and avoids native GPU crashes
+                    // when coexisting with Flutter's Impeller/Skia rendering surface.
+                    val baseOptions = BaseOptions.builder()
+                        .setModelAssetPath(MODEL_ASSET)
+                        .setDelegate(Delegate.CPU)
+                        .build()
 
-                val options = HolisticLandmarker.HolisticLandmarkerOptions.builder()
-                    .setBaseOptions(baseOptions)
-                    .setRunningMode(RunningMode.LIVE_STREAM)
-                    .setMinFaceDetectionConfidence(0.28f)
-                    .setMinFacePresenceConfidence(0.28f)
-                    .setMinPoseDetectionConfidence(0.28f)
-                    .setMinPosePresenceConfidence(0.28f)
-                    .setMinHandLandmarksConfidence(0.28f)
-                    .setResultListener { result, inputImage ->
-                        handleHolisticResult(result, inputImage)
-                    }
-                    .setErrorListener { error ->
-                        isProcessing.set(false)
-                        Log.e(TAG, "MediaPipe Holistic error: ${error.message}")
-                    }
-                    .build()
+                    val options = HolisticLandmarker.HolisticLandmarkerOptions.builder()
+                        .setBaseOptions(baseOptions)
+                        .setRunningMode(RunningMode.VIDEO)
+                        .setMinFaceDetectionConfidence(0.28f)
+                        .setMinFacePresenceConfidence(0.28f)
+                        .setMinPoseDetectionConfidence(0.28f)
+                        .setMinPosePresenceConfidence(0.28f)
+                        .setMinHandLandmarksConfidence(0.28f)
+                        .build()
 
-                holisticLandmarker = HolisticLandmarker.createFromOptions(context, options)
-                Log.i(TAG, "HolisticLandmarker initialized cleanly on background thread (CPU)")
+                    holisticLandmarker = HolisticLandmarker.createFromOptions(context, options)
+                    Log.i(TAG, "HolisticLandmarker initialized cleanly on background thread (CPU)")
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Body tracking unavailable, using hands", e)
+                }
 
                 // Independent HandLandmarker fallback for close-up selfie framing when
                 // shoulders/elbows are offscreen and HolisticLandmarker drops hand ROIs.
-                try {
+                if (fallbackHandLandmarker == null) try {
                     val handBase = BaseOptions.builder()
                         .setModelAssetPath(HAND_FALLBACK_ASSET)
                         .setDelegate(Delegate.CPU)
                         .build()
                     val handOpts = HandLandmarker.HandLandmarkerOptions.builder()
                         .setBaseOptions(handBase)
-                        .setRunningMode(RunningMode.IMAGE)
+                        .setRunningMode(RunningMode.VIDEO)
                         .setNumHands(2)
                         .setMinHandDetectionConfidence(0.25f)
                         .setMinHandPresenceConfidence(0.25f)
@@ -254,8 +263,9 @@ class CameraHolisticController(
                 } catch (he: Throwable) {
                     Log.w(TAG, "Optional HandLandmarker fallback unavailable: ${he.message}")
                 }
-            } catch (e: Throwable) {
-                Log.e(TAG, "Could not initialize HolisticLandmarker: ${e.message}", e)
+                if (holisticLandmarker == null && fallbackHandLandmarker == null) {
+                    reportError("No se pudo iniciar el detector de movimiento")
+                }
             } finally {
                 isInitializingLandmarker.set(false)
             }
@@ -284,7 +294,9 @@ class CameraHolisticController(
             .setTargetResolution(Size(480, 640))
             .setTargetRotation(Surface.ROTATION_0)
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+            // Let CameraX convert and rotate once, on its native image pipeline.
+            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+            .setOutputImageRotationEnabled(true)
             .build()
 
         analysis.setAnalyzer(analysisExecutor) { imageProxy ->
@@ -302,9 +314,9 @@ class CameraHolisticController(
         val landmarker = holisticLandmarker
         val nowMs = SystemClock.uptimeMillis()
         if (isReleased.get() ||
-            landmarker == null ||
-            (nowMs - lastSubmittedMs) < MIN_FRAME_INTERVAL_MS ||
-            !isProcessing.compareAndSet(false, true)
+            (landmarker == null && fallbackHandLandmarker == null) ||
+            !isCameraStarted || eventSink == null ||
+            (nowMs - lastSubmittedMs) < MIN_FRAME_INTERVAL_MS
         ) {
             imageProxy.close()
             return
@@ -312,95 +324,169 @@ class CameraHolisticController(
 
         try {
             lastSubmittedMs = nowMs
-            val rotationDegrees = imageProxy.imageInfo.rotationDegrees
-            val rawBitmap = imageProxy.toBitmap()
-            val uprightBitmap = rotateBitmapToPortrait(rawBitmap, rotationDegrees)
-            if (uprightBitmap !== rawBitmap) {
-                rawBitmap.recycle()
-            }
-
             val tsMs = if (nowMs <= lastTimestampMs) lastTimestampMs + 1 else nowMs
             lastTimestampMs = tsMs
 
-            val mpImage = BitmapImageBuilder(uprightBitmap).build()
-            landmarker.detectAsync(mpImage, tsMs)
+            val bitmap = copyProxyToReusableBitmap(imageProxy)
+            val mpImage = BitmapImageBuilder(bitmap).build()
+            try {
+                // A failed body pass must not discard a usable frame. Keep the
+                // body-probe skip short (<= 60 ms, 1-2 frames) so face/pose
+                // gap-fill never expires and shoulder normalization never jumps.
+                val handDetector = fallbackHandLandmarker
+                val result = if (landmarker != null && tsMs >= nextBodyProbeMs) {
+                    try {
+                        landmarker.detectForVideo(mpImage, tsMs)
+                    } catch (e: Exception) {
+                        if (handDetector == null) throw e
+                        Log.w(TAG, "Retrying with hand detector", e)
+                        null
+                    }
+                } else null
+                handleHolisticResult(result, mpImage, tsMs)
+                if (tsMs >= nextBodyProbeMs && handDetector != null &&
+                    result?.poseLandmarks().isNullOrEmpty() &&
+                    result?.faceLandmarks().isNullOrEmpty() &&
+                    lastRecoveredHandMs == tsMs
+                ) {
+                    nextBodyProbeMs = tsMs + 60L
+                }
+                consecutiveFailures = 0
+            } finally {
+                mpImage.close()
+            }
         } catch (e: Throwable) {
-            isProcessing.set(false)
+            if (++consecutiveFailures == 3) reportError("No se pudo analizar la imagen")
             Log.w(TAG, "Frame analysis skipped: ${e.message}")
         } finally {
             imageProxy.close()
         }
     }
 
-    private fun rotateBitmapToPortrait(source: Bitmap, rotationDegrees: Int): Bitmap {
-        if (rotationDegrees == 0) return source
-        val matrix = Matrix().apply {
-            postRotate(rotationDegrees.toFloat())
+    private fun copyProxyToReusableBitmap(imageProxy: ImageProxy): Bitmap {
+        val plane = imageProxy.planes.firstOrNull()
+        val width = imageProxy.width
+        val height = imageProxy.height
+        if (plane != null && plane.pixelStride == 4 && plane.rowStride == width * 4) {
+            val bmp = reusableBitmap?.takeIf {
+                !it.isRecycled && it.width == width && it.height == height
+            } ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
+                reusableBitmap?.recycle()
+                reusableBitmap = it
+            }
+            val buf = plane.buffer
+            buf.rewind()
+            bmp.copyPixelsFromBuffer(buf)
+            return bmp
         }
-        return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, false)
+        return imageProxy.toBitmap()
     }
 
-    private fun handleHolisticResult(result: HolisticLandmarkerResult, inputImage: MPImage) {
-        isProcessing.set(false)
-        if (isReleased.get() || eventSink == null) return
+    private fun reportError(message: String) {
+        mainHandler.post {
+            if (isCameraStarted && !isReleased.get()) {
+                eventSink?.error("TRACKING_ERROR", message, null)
+            }
+        }
+    }
 
-        try {
-            val poseList = result.poseLandmarks()
-            val faceList = result.faceLandmarks()
-            var leftHandList = result.leftHandLandmarks()
-            var rightHandList = result.rightHandLandmarks()
+    private fun handleHolisticResult(
+        result: HolisticLandmarkerResult?, inputImage: MPImage, timestampMs: Long
+    ) {
+        if (isReleased.get() || !isCameraStarted || eventSink == null) return
 
-            // Close-up fallback: if HolisticLandmarker dropped both hands (e.g. shoulders offscreen),
-            // run independent HandLandmarker directly on the full upright frame!
-            if (leftHandList.isEmpty() && rightHandList.isEmpty()) {
-                val fb = fallbackHandLandmarker
-                if (fb != null) {
-                    try {
-                        val handRes = fb.detect(inputImage)
-                        val hands = handRes.landmarks()
-                        val handed = handRes.handedness()
-                        for (i in hands.indices) {
-                            val label = handed.getOrNull(i)?.firstOrNull()?.categoryName() ?: ""
-                            if (label.equals("Left", ignoreCase = true)) {
-                                if (leftHandList.isEmpty()) leftHandList = hands[i]
-                            } else if (label.equals("Right", ignoreCase = true)) {
-                                if (rightHandList.isEmpty()) rightHandList = hands[i]
-                            } else if (rightHandList.isEmpty()) {
-                                rightHandList = hands[i]
-                            } else if (leftHandList.isEmpty()) {
-                                leftHandList = hands[i]
-                            }
-                        }
-                    } catch (he: Throwable) {
-                        Log.w(TAG, "Hand fallback skipped: ${he.message}")
+        val poseList = result?.poseLandmarks().orEmpty()
+        val faceList = result?.faceLandmarks().orEmpty()
+        var leftHandList = result?.leftHandLandmarks().orEmpty()
+        var rightHandList = result?.rightHandLandmarks().orEmpty()
+
+        // HandLandmarker assumes mirrored selfies. CameraX analysis is unmirrored.
+        // Prefer a visible pose wrist and never count the same hand twice.
+        val fb = fallbackHandLandmarker
+        val missingBoth = leftHandList.isEmpty() && rightHandList.isEmpty()
+        fun raised(index: Int) = poseList.getOrNull(index)?.let {
+            it.visibility().orElse(1f) > 0.45f && it.y() < 0.78f
+        } ?: false
+        // A single signer waving normally only shows one hand. Probe for the
+        // second periodically, but immediately follow a recovered/raised hand.
+        val probeInterval = when {
+            poseList.isEmpty() -> 0L
+            timestampMs - lastRecoveredHandMs < 200 -> 0L
+            leftHandList.isEmpty() && raised(15) -> 0L
+            rightHandList.isEmpty() && raised(16) -> 0L
+            missingBoth -> 85L
+            else -> 250L
+        }
+        if (fb != null && (leftHandList.isEmpty() || rightHandList.isEmpty()) &&
+            timestampMs - lastFallbackMs >= probeInterval) {
+            lastFallbackMs = timestampMs
+            try {
+                val handRes = fb.detectForVideo(inputImage, timestampMs)
+                for ((i, hand) in handRes.landmarks().withIndex()) {
+                    val wrist = hand.firstOrNull() ?: continue
+                    fun distance(p: NormalizedLandmark): Float {
+                        val dx = (p.x() - wrist.x()) * inputImage.width / inputImage.height
+                        val dy = p.y() - wrist.y()
+                        return dx * dx + dy * dy
                     }
+                    // Wrists can touch during two-hand signs. Compare knuckles too.
+                    if (listOf(leftHandList, rightHandList).any { existing ->
+                            existing.size >= 21 && hand.size >= 21 &&
+                                distance(existing[0]) < 0.0025f &&
+                                listOf(5, 9, 17).all { k ->
+                                    val x = (existing[k].x() - hand[k].x()) * inputImage.width / inputImage.height
+                                    val y = existing[k].y() - hand[k].y()
+                                    x * x + y * y < 0.0016f
+                                }
+                        }) continue
+                    fun wristDistance(index: Int) = poseList.getOrNull(index)
+                        ?.takeIf { it.visibility().orElse(1f) > 0.4f }
+                        ?.let { distance(it) } ?: Float.MAX_VALUE
+                    val dl = wristDistance(15)
+                    val dr = wristDistance(16)
+                    val label = handRes.handedness().getOrNull(i)?.firstOrNull()?.categoryName()
+                    val isLeft = when {
+                        dl < 0.0144f && dl < dr * 0.7f -> true
+                        dr < 0.0144f && dr < dl * 0.7f -> false
+                        label == "Right" -> true
+                        label == "Left" -> false
+                        else -> wrist.x() > 0.5f
+                    }
+                    if (isLeft && leftHandList.isEmpty()) leftHandList = hand
+                    else if (!isLeft && rightHandList.isEmpty()) rightHandList = hand
+                    else continue
+                    lastRecoveredHandMs = timestampMs
+                }
+            } catch (e: Exception) {
+                if (result == null) throw e
+                Log.w(TAG, "Hand fallback skipped: ${e.message}")
+            }
+        }
+
+        val payload = HashMap<String, Any>(10)
+        payload["timestampMs"] = timestampMs
+        payload["frameWidth"] = inputImage.width
+        payload["frameHeight"] = inputImage.height
+        payload["isFrontCamera"] = isFrontCamera
+        payload["pose"] = packPose(poseList)
+        payload["face"] = packFaceSubset(faceList)
+        if (faceList.size >= 468) {
+            payload["faceOval"] = packXYZ(FACE_OVAL.map { faceList[it] })
+        }
+        payload["leftHand"] = packXYZ(leftHandList)
+        payload["rightHand"] = packXYZ(rightHandList)
+        if (captureFullFace && faceList.isNotEmpty()) {
+            payload["faceFull"] = packXYZ(faceList.take(468))
+        }
+
+        mainHandler.post {
+            if (!isReleased.get()) {
+                try {
+                    eventSink?.success(payload)
+                } catch (e: Throwable) {
+                    Log.w(TAG, "EventSink emit skipped: ${e.message}")
                 }
             }
-
-            val payload = HashMap<String, Any>(10)
-            payload["timestampMs"] = result.timestampMs()
-            payload["frameWidth"] = inputImage.width
-            payload["frameHeight"] = inputImage.height
-            payload["isFrontCamera"] = isFrontCamera
-            payload["pose"] = packPose(poseList)
-            payload["face"] = packFaceSubset(faceList)
-            payload["leftHand"] = packXYZ(leftHandList)
-            payload["rightHand"] = packXYZ(rightHandList)
-            if (captureFullFace && faceList.isNotEmpty()) {
-                payload["faceFull"] = packXYZ(faceList.take(468))
-            }
-
-            mainHandler.post {
-                if (!isReleased.get()) {
-                    try {
-                        eventSink?.success(payload)
-                    } catch (e: Throwable) {
-                        Log.w(TAG, "EventSink emit skipped: ${e.message}")
-                    }
-                }
-            }
-        } catch (e: Throwable) {
-            Log.w(TAG, "Error packing holistic result: ${e.message}")
         }
     }
 
@@ -457,6 +543,8 @@ class CameraHolisticController(
             } finally {
                 holisticLandmarker = null
                 fallbackHandLandmarker = null
+                reusableBitmap?.recycle()
+                reusableBitmap = null
             }
         }
         analysisExecutor.shutdown()

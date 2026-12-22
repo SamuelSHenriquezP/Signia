@@ -1,8 +1,10 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 
 import 'sign_guides_catalog.dart';
+import 'hand_motion_matcher.dart';
 
 class SignLabelEntry {
   final int index;
@@ -49,6 +51,7 @@ class SignVocabulary {
   final double minMargin;
   final bool useFaceFeatures;
   final List<SignLabelEntry> entries;
+  final HandMotionMatcher? handMotion;
 
   const SignVocabulary({
     required this.version,
@@ -59,6 +62,7 @@ class SignVocabulary {
     required this.minMargin,
     this.useFaceFeatures = false,
     required this.entries,
+    this.handMotion,
   });
 
   List<SignLabelEntry> get signEntries =>
@@ -72,9 +76,10 @@ class SignVocabulary {
           ? entries[index].threshold
           : defaultThreshold;
 
-  factory SignVocabulary.fromJson(Map<String, dynamic> json) {
+  factory SignVocabulary.fromJson(Map<String, dynamic> json, {HandMotionMatcher? handMotion}) {
     final rawLabels = (json['labels'] as List<dynamic>? ?? const []);
     return SignVocabulary(
+      handMotion: handMotion,
       version: (json['version'] as num?)?.toInt() ?? 1,
       sequenceLength: (json['sequence_length'] as num?)?.toInt() ?? 48,
       featureDim: (json['feature_dim'] as num?)?.toInt() ?? 509,
@@ -92,7 +97,19 @@ class SignVocabulary {
     String path = 'assets/ml/labels.json',
   ]) async {
     final text = await rootBundle.loadString(path);
-    return SignVocabulary.fromJson(jsonDecode(text) as Map<String, dynamic>);
+    final json = jsonDecode(text) as Map<String, dynamic>;
+    HandMotionMatcher? matcher;
+    if (path == 'assets/ml/labels.json') {
+      try {
+        final data = await rootBundle.load('assets/ml/hand_motion.bin');
+        matcher = HandMotionMatcher(Float32List.view(
+            data.buffer, data.offsetInBytes, data.lengthInBytes ~/ 4));
+      } catch (_) {
+        // A missing optional reference set must not disable the main model.
+        matcher = null;
+      }
+    }
+    return SignVocabulary.fromJson(json, handMotion: matcher);
   }
 
   static const SignVocabulary fallbackDefault = SignVocabulary(

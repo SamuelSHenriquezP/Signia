@@ -7,6 +7,7 @@ import '../features/holistic_constants.dart';
 import '../features/holistic_feature_extractor.dart';
 import 'avatar_pose_3d.dart';
 import 'fingerspelling_engine.dart';
+import 'open_palm_wave.dart';
 import 'prototype_store.dart';
 import 'self_learning_engine.dart';
 import 'sign_decision_engine.dart';
@@ -26,6 +27,9 @@ class RecognitionSnapshot {
   final bool hasLeftHand;
   final bool hasRightHand;
   final double motionEnergy;
+  /// Recent relative displacement. Negative means toward the camera.
+  final double leftReach;
+  final double rightReach;
 
   /// Direct confidence score for [RealtimeSignRecognizer.practiceTargetLabel]
   /// when running in interactive Practice Mode (0.0 otherwise).
@@ -51,6 +55,8 @@ class RecognitionSnapshot {
     required this.hasLeftHand,
     required this.hasRightHand,
     this.motionEnergy = 0.0,
+    this.leftReach = 0.0,
+    this.rightReach = 0.0,
     this.targetConfidence = 0.0,
     this.phrasePauseDetected = false,
     this.autoLearnedVariant = false,
@@ -88,10 +94,12 @@ class RealtimeSignRecognizer {
   String? _practiceTargetLabel;
   bool enableFingerspelling;
   int _framesSinceLastInfer = 0;
+  int _windowPass = 0;
   int _idleFramesWithoutHands = 0;
   bool _inferInFlight = false;
   double _lastLatencyMs = 0.0;
   double _lastMotionEnergy = 0.0;
+  double _leftReach = 0, _rightReach = 0;
   double _lastTargetConfidence = 0.0;
   int _lastCustomEmitMs = -100000;
   int _lastAnyEmitMs = -100000;
@@ -162,10 +170,14 @@ class RealtimeSignRecognizer {
     _rawWindow.clear();
     _frameTimestamps.clear();
     _framesSinceLastInfer = 0;
+    _windowPass = 0;
     _idleFramesWithoutHands = 0;
+    _lastIngested = null;
     _lastMotionEnergy = 0.0;
+    _leftReach = _rightReach = 0;
     _lastTargetConfidence = 0.0;
     _hasUnspokenPhrase = false;
+    _lastAnyEmitMs = _lastCustomEmitMs = _lastLetterEmitMs = -100000;
     _steadyLetter = null;
     _steadyLetterFrames = 0;
     _lastEmittedLetter = null;
@@ -177,12 +189,44 @@ class RealtimeSignRecognizer {
     );
   }
 
-  Future<RecognitionSnapshot> processFrame(HolisticFrame frame) async {
+  /// Synchronously ingests a camera frame into the feature extractor and sliding
+  /// window without running neural inference (used while an async TFLite call is
+  /// already in flight so zero trajectory frames are ever dropped).
+  void ingestFrame(HolisticFrame frame) {
+    _lastIngested = _ingestOnly(frame);
+  }
+
+  ({Float32List feat, bool hasHands, bool phrasePauseDetected})? _lastIngested;
+
+  ({Float32List feat, bool hasHands, bool phrasePauseDetected}) _ingestOnly(
+    HolisticFrame frame,
+  ) {
+    if (_frameTimestamps.isNotEmpty &&
+        frame.timestampMs - _frameTimestamps.last > 650) {
+      _window.clear();
+      _rawWindow.clear();
+      _extractor.reset();
+      _decisionEngine.update(
+        const [],
+        timestampMs: frame.timestampMs,
+        hasActiveHands: false,
+      );
+    }
+    final elapsed = _frameTimestamps.isEmpty
+        ? 0.0
+        : (frame.timestampMs - _frameTimestamps.last) / 1000;
     _trackFps(frame.timestampMs);
 
     final feat = _extractor.extract(frame);
+    // Short leaky integral avoids flickering on single-frame depth noise.
+    double reach(double previous, bool visible, int offset) {
+      if (!visible || elapsed <= 0 || elapsed > 0.35) return 0;
+      final step = feat[HolisticConstants.dynamicsOffset + offset] * elapsed;
+      return (previous * math.exp(-elapsed / 0.22) + step).clamp(-0.45, 0.45);
+    }
+    _leftReach = reach(_leftReach, frame.hasLeftHand, 2);
+    _rightReach = reach(_rightReach, frame.hasRightHand, 5);
     bool phrasePauseDetected = false;
-    bool autoLearnedVariant = false;
 
     // Honor 1..3-frame GapFill bridges from HolisticFeatureExtractor so brief
     // motion-blur tracking drops never reset the temporal window or EMA state.
@@ -214,9 +258,9 @@ class RealtimeSignRecognizer {
         timestampMs: frame.timestampMs,
         hasActiveHands: false,
       );
-      return _buildSnapshot(
-        frame,
-        emitted: null,
+      return (
+        feat: feat,
+        hasHands: false,
         phrasePauseDetected: phrasePauseDetected,
       );
     }
@@ -243,69 +287,91 @@ class RealtimeSignRecognizer {
       _hasUnspokenPhrase = false;
     }
 
-    String? emitted;
     _framesSinceLastInfer++;
+    return (
+      feat: feat,
+      hasHands: true,
+      phrasePauseDetected: phrasePauseDetected,
+    );
+  }
 
+  Future<RecognitionSnapshot> processFrame(
+    HolisticFrame frame, {
+    bool alreadyIngested = false,
+  }) async {
+    final ingested = alreadyIngested && _lastIngested != null
+        ? _lastIngested!
+        : _ingestOnly(frame);
+    _lastIngested = null;
+    bool phrasePauseDetected = ingested.phrasePauseDetected;
+    bool autoLearnedVariant = false;
+    if (!ingested.hasHands) {
+      return _buildSnapshot(
+        frame,
+        emitted: null,
+        phrasePauseDetected: phrasePauseDetected,
+      );
+    }
+
+    final hasInterpolatedOrLiveHands = true;
+    String? emitted;
+
+    final hola = _indexOfLabel('Hola');
+    final canCheckWave = hola >= 0 && frame.hasAnyHand &&
+        (_activeLabelsLower?.isNotEmpty != true ||
+            _activeLabelsLower!.contains('hola'));
+    final earlyWave = canCheckWave && _window.length >= 4 &&
+        _window.length < minFramesToInfer && frame.outline != null
+        ? openPalmWaveScore(_rawWindow.toList(growable: false))
+        : 0.0;
+    final modelClasses =
+        backend is AndroidTfliteBackend ? (backend as AndroidTfliteBackend).numClasses : null;
+    final classesMatch = modelClasses == null ||
+        modelClasses == vocabulary.entries.length;
     if (backend.isLoaded &&
+        classesMatch &&
         !_inferInFlight &&
-        _window.length >= minFramesToInfer &&
+        (_window.length >= minFramesToInfer || earlyWave > 0) &&
         _framesSinceLastInfer >= inferStride) {
       _framesSinceLastInfer = 0;
       _inferInFlight = true;
       try {
-        final rawList = _window.toList(growable: false);
-        final activeList = _trimInactiveLeading(rawList);
-
-        final fullTensor = HolisticFeatureExtractor.resampleSequence(
-          activeList,
-          targetLength: vocabulary.sequenceLength,
-        );
-        final fullRes = await backend.predict(
-          fullTensor,
-          seqLen: vocabulary.sequenceLength,
-          featDim: vocabulary.featureDim,
-        );
-
-        var chosenProbs = List<double>.from(fullRes.probabilities);
-        var chosenTensor = fullTensor;
-        var chosenSliceLen = activeList.length;
-        var totalLatency = fullRes.latencyMs;
-
-        if (activeList.length >= mediumWindowSize + 6) {
-          final medList = activeList.sublist(activeList.length - mediumWindowSize);
-          final medTensor = HolisticFeatureExtractor.resampleSequence(
-            medList,
-            targetLength: vocabulary.sequenceLength,
-          );
-          final medRes = await backend.predict(
-            medTensor,
-            seqLen: vocabulary.sequenceLength,
-            featDim: vocabulary.featureDim,
-          );
-          totalLatency += medRes.latencyMs;
-          if (_preferCandidateWindow(chosenProbs, medRes.probabilities)) {
-            chosenProbs = List<double>.from(medRes.probabilities);
-            chosenTensor = medTensor;
-            chosenSliceLen = medList.length;
+        // Rotate window lengths across updates while keeping each scale's EMA
+        // and streak isolated inside SignDecisionEngine (so short/medium/long
+        // windows never corrupt one another).
+        final activeList = _window.toList(growable: false);
+        final length = activeList.length;
+        int chosenSliceLen = length;
+        int scaleKey = 0;
+        if (length >= fastWindowSize + 4) {
+          final pass = _windowPass++ % 3;
+          if (pass == 1) {
+            chosenSliceLen = fastWindowSize;
+            scaleKey = 1;
+          } else if (pass == 2 && length >= mediumWindowSize + 6) {
+            chosenSliceLen = mediumWindowSize;
+            scaleKey = 2;
           }
         }
-        if (activeList.length >= fastWindowSize + 4) {
-          final fastList = activeList.sublist(activeList.length - fastWindowSize);
-          final fastTensor = HolisticFeatureExtractor.resampleSequence(
-            fastList,
-            targetLength: vocabulary.sequenceLength,
-          );
-          final fastRes = await backend.predict(
-            fastTensor,
+        final chosenTensor = HolisticFeatureExtractor.resampleSequence(
+          activeList.sublist(length - chosenSliceLen),
+          targetLength: vocabulary.sequenceLength,
+        );
+        late final List<double> chosenProbs;
+        double totalLatency = _lastLatencyMs;
+        if (earlyWave > 0 && length < minFramesToInfer) {
+          // Do not let a noisy 4-frame stretched TFLite call override a clean
+          // temple-anchored close-up wave before minFramesToInfer is reached.
+          chosenProbs = List<double>.filled(vocabulary.entries.length, 0.0);
+          chosenProbs[vocabulary.noneIndex] = 1.0;
+        } else {
+          final result = await backend.predict(
+            chosenTensor,
             seqLen: vocabulary.sequenceLength,
             featDim: vocabulary.featureDim,
           );
-          totalLatency += fastRes.latencyMs;
-          if (_preferCandidateWindow(chosenProbs, fastRes.probabilities)) {
-            chosenProbs = List<double>.from(fastRes.probabilities);
-            chosenTensor = fastTensor;
-            chosenSliceLen = fastList.length;
-          }
+          chosenProbs = List<double>.from(result.probabilities);
+          totalLatency = result.latencyMs;
         }
 
         // Apply user-learned confusion priors (A -> B corrections)
@@ -325,10 +391,15 @@ class RealtimeSignRecognizer {
           if (match != null && match.similarity >= 0.72) {
             final idx = _indexOfLabel(match.label);
             if (idx > 0 && idx < chosenProbs.length) {
-              final weight = match.similarity >= 0.80 ? 0.55 : 0.35;
-              chosenProbs[idx] =
-                  ((1.0 - weight) * chosenProbs[idx] + weight * match.similarity)
-                      .clamp(0.0, 1.0);
+              // Blend the entire distribution. Updating only one class and
+              // renormalizing made even a perfect calibration lose to NINGUNA.
+              final strongMatch = match.similarity >= 0.93 &&
+                  match.margin >= 0.06 && _lastMotionEnergy > 0.25;
+              final weight = strongMatch ? 0.70 : 0.30;
+              for (int i = 0; i < chosenProbs.length; i++) {
+                chosenProbs[i] *= 1 - weight;
+              }
+              chosenProbs[idx] += weight * match.similarity;
               _renormalize(chosenProbs);
             } else if (idx < 0 &&
                 match.similarity >= 0.82 &&
@@ -338,6 +409,71 @@ class RealtimeSignRecognizer {
               customSim = match.similarity;
               _lastCustomEmitMs = frame.timestampMs;
             }
+          }
+        }
+
+        // Full-body training clips often include a resting second hand.
+        // Only back up a rejected window, never override another confident
+        // sign or feed a rule-based match to passive learning.
+        final rejected = customLabelEmitted == null &&
+            (chosenProbs[vocabulary.noneIndex] >= 0.5 ||
+                !chosenProbs.any((p) => p >= 0.45));
+        final checkWave = rejected && canCheckWave && hola < chosenProbs.length;
+        final waveScore = !checkWave
+            ? 0.0
+            : earlyWave > 0
+                ? earlyWave
+                : openPalmWaveScore(_rawWindow.toList(growable: false));
+        final hasReliableShoulders = frame.hasPose &&
+            frame.pose[11].visibility >= 0.42 &&
+            frame.pose[12].visibility >= 0.42 &&
+            frame.pose[11].x > 0.01 &&
+            frame.pose[11].x < 0.99 &&
+            frame.pose[12].x > 0.01 &&
+            frame.pose[12].x < 0.99 &&
+            frame.pose[11].y > 0.05 &&
+            frame.pose[11].y < 0.98 &&
+            frame.pose[12].y > 0.05 &&
+            frame.pose[12].y < 0.98;
+        final partialView = !hasReliableShoulders;
+        final activeIndices = (_activeLabelsLower != null &&
+                _activeLabelsLower!.isNotEmpty)
+            ? vocabulary.entries
+                .where((e) =>
+                    e.index != vocabulary.noneIndex &&
+                    _activeLabelsLower!.contains(e.name.trim().toLowerCase()))
+                .map((e) => e.index)
+                .toSet()
+            : null;
+        final hands = rejected && waveScore == 0 && partialView
+            ? vocabulary.handMotion?.match(
+                _rawWindow.toList(growable: false),
+                allowedIndices: activeIndices,
+              )
+            : null;
+        final candidate = hands?.index ?? hola;
+        final evidence = hands?.weight ?? waveScore;
+        ClassScore? handSuggestion;
+        if (evidence > 0 && candidate >= 0 && candidate < chosenProbs.length &&
+            (_activeLabelsLower?.isNotEmpty != true ||
+                _activeLabelsLower!.contains(vocabulary.labelAt(candidate).toLowerCase()))) {
+          if (hands != null && evidence < 0.5) {
+            // Keep uncertain matches out of the probability smoother and TTS.
+            handSuggestion = ClassScore(
+              index: candidate,
+              label: vocabulary.labelAt(candidate),
+              probability: evidence,
+            );
+          } else {
+            // Guarantee a verified fallback clears both class threshold and
+            // minMargin against NINGUNA without getting stuck in a dead-zone.
+            final effective = evidence >= 0.50
+                ? evidence.clamp(0.60, 0.92)
+                : evidence;
+            for (int i = 0; i < chosenProbs.length; i++) {
+              chosenProbs[i] *= 1 - effective;
+            }
+            chosenProbs[candidate] += effective;
           }
         }
 
@@ -377,8 +513,19 @@ class RealtimeSignRecognizer {
             chosenProbs,
             timestampMs: frame.timestampMs,
             hasActiveHands: hasInterpolatedOrLiveHands,
+            scaleKey: scaleKey,
           );
           emitted = _lastOutcome.emittedLabel;
+          if (emitted == null && handSuggestion != null &&
+              _lastOutcome.suggestions.isEmpty) {
+            _lastOutcome = DecisionOutcome(
+              phase: RecognizerPhase.reading,
+              emittedLabel: null,
+              confidence: 0,
+              top3: _lastOutcome.top3,
+              suggestions: [handSuggestion],
+            );
+          }
         }
 
         // Snapshot 3D Avatar clip & embedding on emission OR medium-confidence suggestion
@@ -397,7 +544,7 @@ class RealtimeSignRecognizer {
           lastCapturedPredictedLabel = labelForClip;
 
           // Safe passive auto-learning on very high-confidence detections
-          if (emitted != null && selfLearningEngine != null) {
+          if (emitted != null && !rejected && selfLearningEngine != null) {
             final top3 = _lastOutcome.top3;
             final secondP = top3.length > 1 ? top3[1].probability : 0.0;
             final margin = _lastOutcome.confidence - secondP;
@@ -413,8 +560,7 @@ class RealtimeSignRecognizer {
         }
 
         if (emitted != null) {
-          _lastAnyEmitMs = frame.timestampMs;
-          _hasUnspokenPhrase = true;
+          markPhrasePending(frame.timestampMs);
           _flushWindowAfterEmit();
         }
       } finally {
@@ -425,8 +571,10 @@ class RealtimeSignRecognizer {
     if (emitted == null && enableFingerspelling) {
       emitted = _detectSteadyFingerspelling(frame);
       if (emitted != null) {
-        _lastAnyEmitMs = frame.timestampMs;
-        _hasUnspokenPhrase = true;
+        lastCapturedClip = null;
+        lastCapturedEmbedding = null;
+        lastCapturedPredictedLabel = null;
+        markPhrasePending(frame.timestampMs);
       }
     }
 
@@ -495,10 +643,18 @@ class RealtimeSignRecognizer {
       hasLeftHand: frame.hasLeftHand,
       hasRightHand: frame.hasRightHand,
       motionEnergy: _lastMotionEnergy,
+      leftReach: _leftReach,
+      rightReach: _rightReach,
       targetConfidence: _lastTargetConfidence,
       phrasePauseDetected: phrasePauseDetected,
       autoLearnedVariant: autoLearnedVariant,
     );
+  }
+
+  /// Manual selections and corrections also need the next natural pause.
+  void markPhrasePending(int timestampMs) {
+    _lastAnyEmitMs = timestampMs;
+    _hasUnspokenPhrase = true;
   }
 
   void _flushWindowAfterEmit() {
@@ -506,22 +662,6 @@ class RealtimeSignRecognizer {
     // gesture can NEVER re-trigger a rapid duplicate recognition.
     _window.clear();
     _rawWindow.clear();
-  }
-
-  List<Float32List> _trimInactiveLeading(List<Float32List> frames) {
-    if (frames.length <= minFramesToInfer) return frames;
-    int firstActive = 0;
-    for (int i = 0; i < frames.length; i++) {
-      final f = frames[i];
-      final hasHand = f[HolisticConstants.masksOffset] > 0.1 ||
-          f[HolisticConstants.masksOffset + 1] > 0.1;
-      if (hasHand) {
-        firstActive = math.max(0, i - 1);
-        break;
-      }
-    }
-    if (frames.length - firstActive < minFramesToInfer) return frames;
-    return frames.sublist(firstActive);
   }
 
   int _indexOfLabel(String label) {
@@ -541,27 +681,6 @@ class RealtimeSignRecognizer {
     for (int i = 0; i < probs.length; i++) {
       probs[i] /= s;
     }
-  }
-
-  bool _preferCandidateWindow(List<double> currentProbs, List<double> candidateProbs) {
-    if (candidateProbs.isEmpty || currentProbs.isEmpty) return false;
-    double bestSign(List<double> p) {
-      double b = 0.0;
-      for (int i = 0; i < p.length; i++) {
-        if (i == vocabulary.noneIndex) continue;
-        if (_activeLabelsLower != null &&
-            _activeLabelsLower!.isNotEmpty &&
-            !_activeLabelsLower!.contains(
-              vocabulary.labelAt(i).trim().toLowerCase(),
-            )) {
-          continue;
-        }
-        if (p[i] > b) b = p[i];
-      }
-      return b;
-    }
-
-    return bestSign(candidateProbs) > bestSign(currentProbs) + 0.04;
   }
 
   void _trackFps(int tsMs) {

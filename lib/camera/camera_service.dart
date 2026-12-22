@@ -1,10 +1,12 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import 'hand_identity_tracker.dart';
 import 'holistic_frame.dart';
 
-/// Flutter bridge for Android CameraX + MediaPipe HolisticLandmarker liveStream.
+/// Flutter bridge for Android CameraX + MediaPipe HolisticLandmarker.
 class CameraService {
   static const MethodChannel _cameraChannel = MethodChannel('com.signia/camera');
   static const EventChannel _holisticChannel =
@@ -45,11 +47,13 @@ class CameraService {
   }
 
   Stream<HolisticFrame> get holisticFrames {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+      return const Stream<HolisticFrame>.empty();
+    }
     _frameStream ??= _holisticChannel
         .receiveBroadcastStream()
-        .handleError((_) {})
         .where((event) => event is Map)
         .map((event) => HolisticFrame.fromPlatformMap(event as Map));
-    return _frameStream!;
+    return _frameStream!.map(HandIdentityTracker().update);
   }
 }

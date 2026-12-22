@@ -44,8 +44,8 @@ class AvatarConfirmSheet extends StatefulWidget {
 }
 
 class _AvatarConfirmSheetState extends State<AvatarConfirmSheet> {
-  bool _showCorrectionPicker = false;
-  late String _selectedCorrection;
+  bool _showCorrectionPicker = true;
+  String? _selectedCorrection;
   final _customSignCtrl = TextEditingController();
   late final TextEditingController _phraseMeaningCtrl;
   bool _saving = false;
@@ -53,12 +53,9 @@ class _AvatarConfirmSheetState extends State<AvatarConfirmSheet> {
   @override
   void initState() {
     super.initState();
-    final signs = widget.vocabulary.signEntries.map((e) => e.name).toList();
-    _selectedCorrection = signs.contains(widget.predictedLabel)
-        ? widget.predictedLabel
-        : (signs.isNotEmpty ? signs.first : widget.predictedLabel);
-    _phraseMeaningCtrl =
-        TextEditingController(text: widget.currentComposedPhrase);
+    _phraseMeaningCtrl = TextEditingController(
+      text: widget.currentComposedPhrase,
+    );
   }
 
   @override
@@ -90,10 +87,14 @@ class _AvatarConfirmSheetState extends State<AvatarConfirmSheet> {
     );
   }
 
-  Future<void> _saveCorrection() async {
+  String get _correction {
     final custom = _customSignCtrl.text.trim();
-    final actual = custom.isNotEmpty ? custom : _selectedCorrection;
-    if (actual.isEmpty) return;
+    return custom.isNotEmpty ? custom : _selectedCorrection ?? '';
+  }
+
+  Future<void> _saveCorrection() async {
+    final actual = _correction;
+    if (actual.isEmpty || _saving) return;
 
     setState(() => _saving = true);
     final res = await widget.selfLearningEngine.confirmOrCorrectSign(
@@ -102,16 +103,12 @@ class _AvatarConfirmSheetState extends State<AvatarConfirmSheet> {
       embedding: widget.capturedEmbedding,
       capturedClip: widget.capturedClip,
     );
+    if (!mounted) return;
     widget.onLabelCorrected?.call(actual);
     widget.onLearnedChanged?.call();
-    if (!mounted) return;
     Navigator.pop(context);
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          '¡Aprendido! Este gesto ahora se reconoce como «${res.label}» (${res.totalVariants} variantes).',
-        ),
-      ),
+      SnackBar(content: Text('Se corrigió la última seña a «${res.label}».')),
     );
   }
 
@@ -123,9 +120,9 @@ class _AvatarConfirmSheetState extends State<AvatarConfirmSheet> {
       widget.currentPhraseGlosses,
       meaning,
     );
+    if (!mounted) return;
     widget.onPhraseLearned?.call(meaning);
     widget.onLearnedChanged?.call();
-    if (!mounted) return;
     Navigator.pop(context);
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -139,10 +136,17 @@ class _AvatarConfirmSheetState extends State<AvatarConfirmSheet> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final signNames = widget.vocabulary.signEntries.map((e) => e.name).toList();
+    final signNames =
+        widget.vocabulary.signEntries
+            .map((e) => e.name)
+            .where((name) => name != widget.predictedLabel)
+            .toSet()
+            .toList()
+          ..sort();
     final clips = <AvatarClip3D>[
       if (widget.capturedClip != null) widget.capturedClip!,
-      ...widget.selfLearningEngine.referenceClipsFor(widget.predictedLabel),
+      if (!_showCorrectionPicker)
+        ...widget.selfLearningEngine.referenceClipsFor(widget.predictedLabel),
     ];
 
     return Padding(
@@ -164,17 +168,15 @@ class _AvatarConfirmSheetState extends State<AvatarConfirmSheet> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'Confirmar con Muñeco 3D',
-                        style: Theme.of(context)
-                            .textTheme
-                            .titleMedium
+                        _showCorrectionPicker
+                            ? 'Corregir seña'
+                            : 'Revisar gesto',
+                        style: Theme.of(context).textTheme.titleMedium
                             ?.copyWith(fontWeight: FontWeight.w800),
                       ),
                       Text(
-                        'Significado interpretado: «${widget.predictedLabel}»',
-                        style: Theme.of(context)
-                            .textTheme
-                            .bodySmall
+                        'Signia entendió «${widget.predictedLabel}»',
+                        style: Theme.of(context).textTheme.bodySmall
                             ?.copyWith(color: scheme.primary),
                       ),
                     ],
@@ -185,44 +187,41 @@ class _AvatarConfirmSheetState extends State<AvatarConfirmSheet> {
             const SizedBox(height: 12),
 
             // Interactive 3D Humanoid replaying captured gesture + standard reference
-            HumanoidAvatar3D(
-              clips: clips,
-              height: 225,
-              onTrainMachineFromClip: (clip) async {
-                final custom = _customSignCtrl.text.trim();
-                final targetLabel = _showCorrectionPicker
-                    ? (custom.isNotEmpty ? custom : _selectedCorrection)
-                    : widget.predictedLabel;
-                final labeledClip = AvatarClip3D(
-                  label: targetLabel,
-                  sourceTag: clip.sourceTag,
-                  frames: clip.frames,
-                );
-                final report = await AvatarToMachineTrainer.trainFromAvatarClip(
-                  clip: labeledClip,
-                  prototypeStore: widget.selfLearningEngine.prototypeStore,
-                  useFaceFeatures: widget.vocabulary.useFaceFeatures,
-                  targetLength: widget.vocabulary.sequenceLength,
-                );
-                await widget.selfLearningEngine.confirmOrCorrectSign(
-                  confirmedLabel: targetLabel,
-                  predictedLabel: widget.predictedLabel,
-                  capturedClip: labeledClip,
-                );
-                if (targetLabel != widget.predictedLabel) {
-                  widget.onLabelCorrected?.call(targetLabel);
-                }
-                widget.onLearnedChanged?.call();
-                if (!context.mounted) return;
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text(
-                      'Muñeco 3D entrenó a la IA con ${report.generatedVariants} variantes para «${report.label}» (${report.computeMs} ms).',
+            if (!_showCorrectionPicker)
+              HumanoidAvatar3D(
+                clips: clips,
+                height: 225,
+                onTrainMachineFromClip: (clip) async {
+                  final targetLabel = widget.predictedLabel;
+                  final labeledClip = AvatarClip3D(
+                    label: targetLabel,
+                    sourceTag: clip.sourceTag,
+                    frames: clip.frames,
+                  );
+                  final report =
+                      await AvatarToMachineTrainer.trainFromAvatarClip(
+                        clip: labeledClip,
+                        prototypeStore:
+                            widget.selfLearningEngine.prototypeStore,
+                        useFaceFeatures: widget.vocabulary.useFaceFeatures,
+                        targetLength: widget.vocabulary.sequenceLength,
+                      );
+                  await widget.selfLearningEngine.confirmOrCorrectSign(
+                    confirmedLabel: targetLabel,
+                    predictedLabel: widget.predictedLabel,
+                    capturedClip: labeledClip,
+                  );
+                  widget.onLearnedChanged?.call();
+                  if (!context.mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        'Muñeco 3D entrenó a la IA con ${report.generatedVariants} variantes para «${report.label}» (${report.computeMs} ms).',
+                      ),
                     ),
-                  ),
-                );
-              },
-            ),
+                  );
+                },
+              ),
             const SizedBox(height: 12),
 
             if (!_showCorrectionPicker) ...[
@@ -232,7 +231,7 @@ class _AvatarConfirmSheetState extends State<AvatarConfirmSheet> {
                     child: FilledButton.icon(
                       onPressed: _saving ? null : _confirmAsPredicted,
                       icon: const Icon(Icons.check_circle_rounded),
-                      label: const Text('Sí, aprender variante'),
+                      label: const Text('Confirmar'),
                     ),
                   ),
                   const SizedBox(width: 10),
@@ -247,59 +246,69 @@ class _AvatarConfirmSheetState extends State<AvatarConfirmSheet> {
               ),
             ] else ...[
               DropdownButtonFormField<String>(
-                initialValue: signNames.contains(_selectedCorrection)
-                    ? _selectedCorrection
-                    : signNames.first,
+                initialValue: _selectedCorrection,
+                isExpanded: true,
+                menuMaxHeight: 340,
                 decoration: const InputDecoration(
-                  labelText: '¿Qué seña hiciste realmente?',
+                  labelText: '¿Qué seña hiciste?',
                   border: OutlineInputBorder(),
                   isDense: true,
                 ),
                 items: signNames
                     .map((s) => DropdownMenuItem(value: s, child: Text(s)))
                     .toList(),
-                onChanged: (v) {
-                  if (v != null) setState(() => _selectedCorrection = v);
-                },
+                onChanged: _saving
+                    ? null
+                    : (v) {
+                        _customSignCtrl.clear();
+                        setState(() => _selectedCorrection = v);
+                      },
               ),
               const SizedBox(height: 10),
               TextField(
                 controller: _customSignCtrl,
+                enabled: !_saving,
+                onChanged: (_) => setState(() {}),
                 decoration: const InputDecoration(
-                  labelText: 'O escribe un significado nuevo (opcional)',
+                  labelText: 'O escribe la palabra',
                   hintText: 'Ej.: Agua, Ayuda, Casa...',
                   border: OutlineInputBorder(),
                   isDense: true,
                 ),
               ),
               const SizedBox(height: 10),
-              Row(
+              Wrap(
+                alignment: WrapAlignment.spaceBetween,
                 children: [
                   TextButton(
-                    onPressed: () =>
-                        setState(() => _showCorrectionPicker = false),
-                    child: const Text('Volver'),
+                    onPressed: _saving
+                        ? null
+                        : () => setState(() => _showCorrectionPicker = false),
+                    child: const Text('Ver gesto'),
                   ),
-                  const Spacer(),
                   FilledButton.icon(
-                    onPressed: _saving ? null : _saveCorrection,
-                    icon: const Icon(Icons.auto_awesome_rounded, size: 18),
-                    label: const Text('Guardar corrección'),
+                    onPressed:
+                        _saving ||
+                            _correction.isEmpty ||
+                            _correction == widget.predictedLabel
+                        ? null
+                        : _saveCorrection,
+                    icon: const Icon(Icons.check_rounded, size: 18),
+                    label: const Text('Guardar'),
                   ),
                 ],
               ),
             ],
 
             // Multi-sign sequence meaning teaching
-            if (widget.currentPhraseGlosses.length >= 2) ...[
+            if (!_showCorrectionPicker &&
+                widget.currentPhraseGlosses.length >= 2) ...[
               const SizedBox(height: 16),
               const Divider(),
               const SizedBox(height: 8),
               Text(
                 'Secuencia detectada (${widget.currentPhraseGlosses.join(" + ")})',
-                style: Theme.of(context)
-                    .textTheme
-                    .labelLarge
+                style: Theme.of(context).textTheme.labelLarge
                     ?.copyWith(fontWeight: FontWeight.bold),
               ),
               const SizedBox(height: 6),

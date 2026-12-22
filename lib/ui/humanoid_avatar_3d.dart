@@ -89,9 +89,8 @@ class _HumanoidAvatar3DState extends State<HumanoidAvatar3D>
     _controller = AnimationController(
       vsync: this,
       duration: _durationForActiveClip(),
-    )
-      ..addListener(_onAnimationTick)
-      ..repeat();
+    )..addListener(_onAnimationTick);
+    if (widget.livePose == null) _controller.repeat();
   }
 
   @override
@@ -112,16 +111,21 @@ class _HumanoidAvatar3DState extends State<HumanoidAvatar3D>
     if (_clipIndex >= widget.clips.length) {
       _clipIndex = 0;
     }
-    final targetDur = _durationForActiveClip();
-    if (_controller.duration != targetDur) {
-      _controller.duration = targetDur;
-      if (_playing && widget.livePose == null) {
+    final wasLive = oldWidget.livePose != null;
+    final isLive = widget.livePose != null;
+    if (isLive) {
+      if (!wasLive) _controller.stop();
+    } else {
+      final targetDur = _durationForActiveClip();
+      if (_playing && (wasLive || _controller.duration != targetDur)) {
+        _controller.duration = targetDur;
+        if (wasLive) _controller.reset();
         _controller.repeat();
+      } else {
+        _controller.duration = targetDur;
       }
     }
     if (_useAndroidVrm && _vrmReady) {
-      final wasLive = oldWidget.livePose != null;
-      final isLive = widget.livePose != null;
       if (wasLive != isLive) {
         _avatarChannel?.invokeMethod('setMirror', {'isMirror': isLive});
       }
@@ -176,7 +180,12 @@ class _HumanoidAvatar3DState extends State<HumanoidAvatar3D>
     // Cap bridge updates at ~30 FPS; Three.js interpolates smoothly at 60 FPS
     if (!force && nowMs - _lastSentPoseMs < 32) return;
     _lastSentPoseMs = nowMs;
-    ch.invokeMethod('setPose', {'poseJson': jsonEncode(pose.toJson())});
+    final payload = pose.toJson();
+    if (widget.livePose == null &&
+        _activeClip.activeLabelAt(_activeClipTimeMs()).trim().toLowerCase() == 'hola') {
+      payload['greeting'] = true;
+    }
+    ch.invokeMethod('setPose', {'poseJson': jsonEncode(payload)});
   }
 
   @override

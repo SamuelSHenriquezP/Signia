@@ -89,7 +89,7 @@ class _PracticeSessionScreenState extends State<PracticeSessionScreen> {
       vocabulary: widget.vocabulary,
       prototypeStore: widget.prototypeStore,
       selfLearningEngine: widget.selfLearningEngine,
-      minFramesToInfer: 10,
+      minFramesToInfer: 6,
       inferStride: 2,
     );
     _configureForCurrentSign();
@@ -111,7 +111,14 @@ class _PracticeSessionScreenState extends State<PracticeSessionScreen> {
   void _attachStream() {
     _sub?.cancel();
     if (defaultTargetPlatform != TargetPlatform.android) return;
-    _sub = widget.cameraService.holisticFrames.listen(_onFrame);
+    _sub = widget.cameraService.holisticFrames.listen(_onFrame,
+        onError: (Object error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Se interrumpió el seguimiento de manos')),
+        );
+      }
+    });
   }
 
   Future<void> _onFrame(HolisticFrame frame) async {

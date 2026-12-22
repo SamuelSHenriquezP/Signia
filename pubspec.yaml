@@ -21,6 +21,7 @@ flutter:
   uses-material-design: true
   assets:
     - assets/ml/model.tflite
+    - assets/ml/hand_motion.bin
     - assets/ml/labels.json
     - assets/ml/lsc_reference_clips.json
     - assets/avatar/

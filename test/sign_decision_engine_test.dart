@@ -109,6 +109,59 @@ void main() {
           .toList();
       expect(emittedLabels, ['Gracias']);
     });
+
+    test('isolates EMA and streaks across temporal scales and chains distinct signs rapidly', () {
+      const vocab = SignVocabulary(
+        version: 1,
+        sequenceLength: 48,
+        featureDim: 509,
+        noneIndex: 0,
+        defaultThreshold: 0.50,
+        minMargin: 0.12,
+        entries: [
+          SignLabelEntry(index: 0, name: 'NINGUNA', threshold: 0.50),
+          SignLabelEntry(index: 1, name: 'Hola', threshold: 0.50),
+          SignLabelEntry(index: 2, name: 'Gracias', threshold: 0.50),
+        ],
+      );
+      final engine = SignDecisionEngine(vocabulary: vocab);
+
+      // Scale 1 sees Hola at 0.53 (needs 2-frame streak since < 0.56).
+      final s1a = engine.update(
+        const [0.35, 0.53, 0.12],
+        timestampMs: 1000,
+        hasActiveHands: true,
+        scaleKey: 1,
+      );
+      expect(s1a.emittedLabel, isNull);
+
+      // Alternating Scale 0 (long idle window) outputs NINGUNA — must NOT wipe Scale 1's streak!
+      final s0 = engine.update(
+        const [0.95, 0.03, 0.02],
+        timestampMs: 1060,
+        hasActiveHands: true,
+        scaleKey: 0,
+      );
+      expect(s0.emittedLabel, isNull);
+
+      // Second Scale 1 hit completes streak and emits Hola!
+      final s1b = engine.update(
+        const [0.35, 0.53, 0.12],
+        timestampMs: 1120,
+        hasActiveHands: true,
+        scaleKey: 1,
+      );
+      expect(s1b.emittedLabel, 'Hola');
+
+      // Different sign ('Gracias') 600 ms later must emit cleanly (no 1100 ms drop!)
+      final nextSign = engine.update(
+        const [0.10, 0.05, 0.85],
+        timestampMs: 1720,
+        hasActiveHands: true,
+        scaleKey: 0,
+      );
+      expect(nextSign.emittedLabel, 'Gracias');
+    });
   });
 
   group('RealtimeSignRecognizer', () {

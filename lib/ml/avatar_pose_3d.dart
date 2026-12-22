@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import '../camera/hand_depth.dart';
 import '../camera/holistic_frame.dart';
 import '../features/holistic_constants.dart';
 
@@ -31,6 +32,8 @@ class AvatarPose3D {
   final List<Landmark3D> rightHand;
 
   /// Non-manual facial cues (RNM)
+  final double leftTempleContact;
+  final double rightTempleContact;
   final double headPitch; // -1..1
   final double headYaw; // -1..1
   final double headRoll; // -1..1
@@ -51,6 +54,8 @@ class AvatarPose3D {
     required this.rightHip,
     this.leftHand = const [],
     this.rightHand = const [],
+    this.leftTempleContact = 0,
+    this.rightTempleContact = 0,
     this.headPitch = 0.0,
     this.headYaw = 0.0,
     this.headRoll = 0.0,
@@ -103,13 +108,21 @@ class AvatarPose3D {
     int? relativeTimestampMs,
   }) {
     final ts = relativeTimestampMs ?? frame.timestampMs;
-    if (!frame.hasPose) return AvatarPose3D.neutral(timestampMs: ts);
+    if (!frame.hasPose && !frame.hasAnyHand) {
+      return AvatarPose3D.neutral(timestampMs: ts);
+    }
     final aspect = frame.aspectRatio;
+    final outline = frame.outline;
     // Match official LSC reference clip scaling: Pose Z uses ~0.42 depth gain
     Landmark3D iso(Landmark3D p) => Landmark3D(p.x * aspect, p.y, p.z * 0.42);
 
-    final rawLSh = frame.pose[11];
-    final rawRSh = frame.pose[12];
+    // A hand-only detection can still animate the arms. Invisible joints
+    // select the same elbow and wrist fallbacks as an occluded body.
+    final pose = frame.hasPose
+        ? frame.pose
+        : List.filled(33, const PoseLandmark(0, 0, 0, visibility: 0));
+    final rawLSh = pose[11];
+    final rawRSh = pose[12];
     final lSh = iso(rawLSh);
     final rSh = iso(rawRSh);
     final shouldersOk = rawLSh.visibility > 0.40 &&
@@ -123,7 +136,13 @@ class AvatarPose3D {
     double sw;
     // Deterministic anatomical orientation (never flip on noisy earDx!)
     const double xFlip = 1.0;
-    if (shouldersOk) {
+    if (!shouldersOk && outline != null) {
+      sw = (outline.width * aspect * 2.5).clamp(0.12, 1.20);
+      mid = Landmark3D(outline.centerX * aspect, outline.eyeY + sw * 0.62, 0);
+    } else if (!frame.hasPose) {
+      mid = Landmark3D(0.5 * aspect, 0.72, 0);
+      sw = 0.60 * aspect;
+    } else if (shouldersOk) {
       mid = (lSh + rSh) * 0.5;
       final dx = lSh.x - rSh.x;
       final dy = lSh.y - rSh.y;
@@ -159,61 +178,68 @@ class AvatarPose3D {
       Landmark3D anchorWrist,
     ) {
       final wRawZ = rawHand[0].z;
-      final safeAnchorZ = anchorWrist.z.clamp(-0.95, -0.25);
+      final depth = HandDepth.measure(frame,
+          left: identical(rawHand, frame.leftHand));
+      final safeAnchorZ = depth?.avatarZ ?? anchorWrist.z.clamp(-1.4, -0.14);
+      // Retarget the knuckles relative to the measured temple and eye line.
+      // Translate the whole hand so finger angles and wrist motion survive.
+      double shiftX = 0, shiftY = 0;
+      if (outline != null) {
+        final palm = rawHand[9];
+        final gap = outline.gap(palm);
+        final dy = (palm.y - outline.eyeY) / outline.height;
+        final blend = ((1.05 - dy.abs()) * 2.2).clamp(0.0, 1.0) *
+            ((1.4 - gap) * 1.8).clamp(0.0, 1.0);
+        final x = (palm.x - outline.centerX) / outline.width;
+        // GLB eyes are 0.78 shoulder widths above the shoulders.
+        shiftX = (x * 0.72 - (palm.x * aspect - mid.x) / sw)
+                .clamp(-0.5, 0.5) * blend;
+        shiftY = (-0.78 + dy * 0.90 - (palm.y - mid.y) / sw)
+                .clamp(-0.5, 0.5) * blend;
+      }
       return rawHand.map((hp) {
-        final vx = (((hp.x * aspect) - mid.x) / sw * xFlip).clamp(-1.55, 1.55);
-        final vy = ((hp.y - mid.y) / sw).clamp(-1.15, 1.55);
+        final vx = (((hp.x * aspect) - mid.x) / sw + shiftX).clamp(-1.8, 1.8);
+        final vy = ((hp.y - mid.y) / sw + shiftY).clamp(-1.85, 1.55);
         final vz = (safeAnchorZ + ((hp.z - wRawZ) * aspect / sw) * 0.65)
-            .clamp(-1.25, 0.25);
+            .clamp(-1.85, 0.25);
         return Landmark3D(vx, vy, vz);
       }).toList(growable: false);
     }
 
-    final lHipRaw = frame.pose[23];
-    final rHipRaw = frame.pose[24];
+    final lHipRaw = pose[23];
+    final rHipRaw = pose[24];
     final hipsVisible = lHipRaw.visibility > 0.35 && rHipRaw.visibility > 0.35;
 
     final poseLs = shouldersOk ? norm(rawLSh) : const Landmark3D(0.50, 0.0, 0.0);
     final poseRs = shouldersOk ? norm(rawRSh) : const Landmark3D(-0.50, 0.0, 0.0);
-    final poseLw = frame.pose[15].visibility > 0.40
-        ? norm(frame.pose[15])
+    final poseLw = pose[15].visibility > 0.40
+        ? norm(pose[15])
         : const Landmark3D(0.56, 1.05, -0.18);
-    final poseRw = frame.pose[16].visibility > 0.40
-        ? norm(frame.pose[16])
+    final poseRw = pose[16].visibility > 0.40
+        ? norm(pose[16])
         : const Landmark3D(-0.56, 1.05, -0.18);
 
-    var leftHand = frame.hasLeftHand
+    final leftHand = frame.hasLeftHand
         ? normHandAnchored(frame.leftHand, poseLw)
         : const <Landmark3D>[];
-    var rightHand = frame.hasRightHand
+    final rightHand = frame.hasRightHand
         ? normHandAnchored(frame.rightHand, poseRw)
         : const <Landmark3D>[];
 
-    // Ensure each detected hand stays attached to its nearest real body wrist in 2D (X, Y)
-    // so arms NEVER cross-wire if MediaPipe briefly swaps hand labels on front camera.
-    double dist2D(Landmark3D a, Landmark3D b) =>
-        math.sqrt(math.pow(a.x - b.x, 2) + math.pow(a.y - b.y, 2));
-    if (leftHand.isNotEmpty && rightHand.isNotEmpty) {
-      final dSame = dist2D(leftHand[0], poseLw) + dist2D(rightHand[0], poseRw);
-      final dSwap = dist2D(leftHand[0], poseRw) + dist2D(rightHand[0], poseLw);
-      if (dSwap < dSame * 0.85) {
-        final tmpL = normHandAnchored(frame.rightHand, poseLw);
-        final tmpR = normHandAnchored(frame.leftHand, poseRw);
-        leftHand = tmpL;
-        rightHand = tmpR;
+    // Compute contact before retargeting, using the real fingertip and
+    // temple. Do not decide handedness again in avatar coordinates.
+    double templeContact(List<Landmark3D> hand, double side) {
+      if (outline == null || hand.length < 21) return 0;
+      final tip = hand[8];
+      if ((tip.x - outline.centerX) * side < 0 ||
+          hand[9].y >= hand[0].y || tip.y >= hand[6].y) {
+        return 0;
       }
-    } else if (leftHand.isNotEmpty &&
-        frame.pose[15].visibility > 0.35 &&
-        frame.pose[16].visibility > 0.35 &&
-        dist2D(leftHand[0], poseRw) < dist2D(leftHand[0], poseLw) * 0.78) {
-      rightHand = normHandAnchored(frame.leftHand, poseRw);
-      leftHand = const <Landmark3D>[];
-    } else if (rightHand.isNotEmpty &&
-        frame.pose[15].visibility > 0.35 &&
-        frame.pose[16].visibility > 0.35 &&
-        dist2D(rightHand[0], poseLw) < dist2D(rightHand[0], poseRw) * 0.78) {
-      leftHand = normHandAnchored(frame.rightHand, poseLw);
-      rightHand = const <Landmark3D>[];
+      final gap = outline.gap(tip);
+      final dy = (tip.y - outline.eyeY) / outline.height;
+      final horizontal = (1.7 - gap.abs() * 6).clamp(0.0, 1.0);
+      final vertical = (1.7 - (dy + 0.1).abs() * 5).clamp(0.0, 1.0);
+      return horizontal * vertical;
     }
 
     // If a hand is NOT visible, relax that arm calmly instead of feeding hallucinated offscreen pose wrists
@@ -225,14 +251,14 @@ class AvatarPose3D {
         : const Landmark3D(-0.56, 1.05, -0.18);
 
     // Synthesize clean anatomical elbow when close-up elbows are offscreen
-    final finalLe = frame.pose[13].visibility > 0.45 && shouldersOk
+    final finalLe = shouldersOk && pose[13].visibility > 0.45
         ? norm(frame.pose[13])
         : clampBody(Landmark3D(
             (poseLs.x + finalLw.x) * 0.5 + 0.28,
             math.max(poseLs.y, finalLw.y) + 0.32,
             (poseLs.z + finalLw.z) * 0.5 + 0.12,
           ));
-    final finalRe = frame.pose[14].visibility > 0.45 && shouldersOk
+    final finalRe = shouldersOk && pose[14].visibility > 0.45
         ? norm(frame.pose[14])
         : clampBody(Landmark3D(
             (poseRs.x + finalRw.x) * 0.5 - 0.28,
@@ -288,7 +314,9 @@ class AvatarPose3D {
 
     return AvatarPose3D(
       timestampMs: ts,
-      nose: norm(frame.pose[0]),
+      nose: frame.hasPose
+          ? norm(pose[0])
+          : const Landmark3D(0.0, -0.58, -0.10),
       leftShoulder: poseLs,
       rightShoulder: poseRs,
       leftElbow: finalLe,
@@ -300,6 +328,8 @@ class AvatarPose3D {
           hipsVisible ? norm(rHipRaw) : const Landmark3D(-0.34, 1.32, 0.0),
       leftHand: leftHand,
       rightHand: rightHand,
+      leftTempleContact: templeContact(frame.leftHand, 1),
+      rightTempleContact: templeContact(frame.rightHand, -1),
       headPitch: pitch,
       headYaw: yaw,
       headRoll: roll,
@@ -532,6 +562,8 @@ class AvatarPose3D {
       rightHip: lp(a.rightHip, b.rightHip),
       leftHand: lh(a.leftHand, b.leftHand),
       rightHand: lh(a.rightHand, b.rightHand),
+      leftTempleContact: a.leftTempleContact + (b.leftTempleContact - a.leftTempleContact) * u,
+      rightTempleContact: a.rightTempleContact + (b.rightTempleContact - a.rightTempleContact) * u,
       headPitch: a.headPitch + (b.headPitch - a.headPitch) * u,
       headYaw: a.headYaw + (b.headYaw - a.headYaw) * u,
       headRoll: a.headRoll + (b.headRoll - a.headRoll) * u,
@@ -610,6 +642,8 @@ class AvatarPose3D {
         'rh': rightHip.toJson(),
         'lhand': leftHand.map((e) => e.toJson()).toList(),
         'rhand': rightHand.map((e) => e.toJson()).toList(),
+        if (leftTempleContact > 0) 'ltc': leftTempleContact,
+        if (rightTempleContact > 0) 'rtc': rightTempleContact,
         'hp': headPitch,
         'hy': headYaw,
         'hr': headRoll,
@@ -635,6 +669,8 @@ class AvatarPose3D {
         rightHand: (j['rhand'] as List? ?? const [])
             .map((e) => Landmark3D.fromJson(e as List))
             .toList(growable: false),
+        leftTempleContact: (j['ltc'] as num?)?.toDouble() ?? 0,
+        rightTempleContact: (j['rtc'] as num?)?.toDouble() ?? 0,
         headPitch: (j['hp'] as num?)?.toDouble() ?? 0.0,
         headYaw: (j['hy'] as num?)?.toDouble() ?? 0.0,
         headRoll: (j['hr'] as num?)?.toDouble() ?? 0.0,
@@ -742,6 +778,8 @@ class AvatarClip3D {
               rightHip: interp.rightHip,
               leftHand: interp.leftHand,
               rightHand: interp.rightHand,
+              leftTempleContact: interp.leftTempleContact,
+              rightTempleContact: interp.rightTempleContact,
               headPitch: interp.headPitch,
               headYaw: interp.headYaw,
               headRoll: interp.headRoll,
@@ -772,6 +810,8 @@ class AvatarClip3D {
             rightHip: f.rightHip,
             leftHand: f.leftHand,
             rightHand: f.rightHand,
+            leftTempleContact: f.leftTempleContact,
+            rightTempleContact: f.rightTempleContact,
             headPitch: f.headPitch,
             headYaw: f.headYaw,
             headRoll: f.headRoll,

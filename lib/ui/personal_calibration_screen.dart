@@ -57,7 +57,7 @@ class _PersonalCalibrationScreenState extends State<PersonalCalibrationScreen> {
   static const int _recommendedReps = 3;
 
   final _customCtrl = TextEditingController();
-  late final HolisticFeatureExtractor _extractor;
+  late HolisticFeatureExtractor _extractor;
 
   String _selectedSign = 'Gracias';
   bool _isRecording = false;
@@ -96,6 +96,18 @@ class _PersonalCalibrationScreenState extends State<PersonalCalibrationScreen> {
   @override
   void didUpdateWidget(covariant PersonalCalibrationScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.vocabulary.useFaceFeatures !=
+        widget.vocabulary.useFaceFeatures) {
+      _extractor = HolisticFeatureExtractor(
+        useFaceFeatures: widget.vocabulary.useFaceFeatures,
+      );
+    }
+    if (oldWidget.vocabulary != widget.vocabulary) {
+      final signs = widget.vocabulary.signEntries.map((e) => e.name).toList();
+      if (signs.isNotEmpty && !signs.contains(_selectedSign)) {
+        _selectedSign = signs.first;
+      }
+    }
     if (oldWidget.isActive != widget.isActive) {
       if (widget.isActive) {
         _attachStream();
@@ -115,7 +127,14 @@ class _PersonalCalibrationScreenState extends State<PersonalCalibrationScreen> {
   void _attachStream() {
     _sub?.cancel();
     if (defaultTargetPlatform != TargetPlatform.android) return;
-    _sub = widget.cameraService.holisticFrames.listen(_onFrame);
+    _sub = widget.cameraService.holisticFrames.listen(_onFrame,
+        onError: (Object error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Se interrumpió el seguimiento de manos')),
+        );
+      }
+    });
   }
 
   void _detachStream() {

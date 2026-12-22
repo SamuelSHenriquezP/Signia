@@ -37,12 +37,12 @@ class RnmGrammarDetector {
   }
 
   /// Updates RNM state from a live [HolisticFrame] and returns the active [RnmCue].
-  RnmCue updateFromFrame(HolisticFrame frame) {
+  RnmCue updateFromFrame(HolisticFrame frame, {AvatarPose3D? pose}) {
     if (!frame.hasFace) {
       _currentCue = RnmCue.neutral;
       return _currentCue;
     }
-    final pose = AvatarPose3D.fromHolisticFrame(frame);
+    pose ??= AvatarPose3D.fromHolisticFrame(frame);
     return updateFromAngles(
       headYaw: pose.headYaw,
       headPitch: pose.headPitch,

@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import '../camera/hand_depth.dart';
 import '../camera/holistic_frame.dart';
 import 'holistic_constants.dart';
 
@@ -41,6 +42,10 @@ class HolisticFeatureExtractor {
   bool _prevHasLeft = false;
   bool _prevHasRight = false;
   bool _prevHasFace = false;
+  bool _prevHasPose = false;
+  int _prevRefMode = -1;
+  HandDepth? _prevLeftDepth, _prevRightDepth;
+  bool? _prevFrontCamera;
 
   void reset() {
     _lastLeftHandIso = null;
@@ -55,6 +60,10 @@ class HolisticFeatureExtractor {
     _prevHasLeft = false;
     _prevHasRight = false;
     _prevHasFace = false;
+    _prevHasPose = false;
+    _prevRefMode = -1;
+    _prevLeftDepth = _prevRightDepth = null;
+    _prevFrontCamera = null;
   }
 
   /// Extracts a single 509-dim feature vector for [frame].
@@ -134,6 +143,7 @@ class HolisticFeatureExtractor {
     Landmark3D shoulderMid = Landmark3D(0.5 * aspect, 0.72, 0.0);
     double shoulderWidth = 0.34 * aspect;
     bool shouldersReliable = false;
+    int refMode = 3;
     if (hasPose) {
       final lSh = poseIso[11];
       final rSh = poseIso[12];
@@ -150,11 +160,10 @@ class HolisticFeatureExtractor {
           rawR.y > 0.05 &&
           rawR.y < 0.98;
       if (shouldersReliable) {
+        refMode = 0;
         shoulderMid = (lSh + rSh) * 0.5;
-        // Use 2D horizontal+vertical shoulder distance to avoid MediaPipe Pose Z noise
-        final dx = lSh.x - rSh.x;
-        final dy = lSh.y - rSh.y;
-        shoulderWidth = math.max(math.sqrt(dx * dx + dy * dy), 0.06);
+        // Same 3D scale as training/features.py, including torso rotation.
+        shoulderWidth = math.max(_dist3(lSh, rSh), 0.05);
       } else {
         // Close-up head-anchored anatomical reconstruction (ears / eyes / nose)
         final rawNose = frame.pose[0];
@@ -163,6 +172,7 @@ class HolisticFeatureExtractor {
         final rawLEye = frame.pose[2];
         final rawREye = frame.pose[5];
         if (rawNose.visibility > 0.35) {
+          refMode = 1;
           final nose = poseIso[0];
           double? estSw;
           if (rawLEar.visibility > 0.35 && rawREar.visibility > 0.35) {
@@ -190,20 +200,15 @@ class HolisticFeatureExtractor {
             nose.z + sw * 0.12,
           );
         } else {
+          refMode = 2;
           shoulderMid = (lSh + rSh) * 0.5;
           shoulderWidth = math.max(_dist3(lSh, rSh), 0.08);
         }
       }
     } else if (hasLeft || hasRight) {
-      // Extreme close-up where Pose dropped out completely: anchor from visible hand palm
-      final h = hasRight ? rightHandIso : leftHandIso!;
-      final palmLen = math.max(_dist3(h[0], h[9]), 0.04);
-      shoulderWidth = (palmLen * 2.55).clamp(0.12, 1.20);
-      shoulderMid = Landmark3D(
-        0.5 * aspect,
-        (h[0].y + shoulderWidth * 0.35).clamp(0.35, 1.15),
-        h[0].z + shoulderWidth * 0.25,
-      );
+      // Keep a fixed reference when pose drops out. Using the wrist as
+      // origin erased vertical motion and made scale depend on palm rotation.
+      shoulderWidth = 0.60 * aspect;
     }
 
     // --- BLOCK A: Pose (39 dims) ---
@@ -309,33 +314,54 @@ class HolisticFeatureExtractor {
 
     final velocity = Float32List(HolisticConstants.kinematicStateDim);
     final accel = Float32List(HolisticConstants.kinematicStateDim);
+    final leftDepth = HandDepth.measure(frame, left: true);
+    final rightDepth = HandDepth.measure(frame, left: false);
 
     if (_prevKinematic != null && _prevTimestampMs != null) {
       final rawDt = (frame.timestampMs - _prevTimestampMs!) / 1000.0;
       final dt = rawDt.clamp(1.0 / 60.0, 0.20);
       final prevK = _prevKinematic!;
+      final sameRef = _prevRefMode == refMode;
+      final validLeft = hasLeft && _prevHasLeft;
+      final validRight = hasRight && _prevHasRight;
+      final validPose = hasPose && _prevHasPose && sameRef;
+      final validFace = hasFace && _prevHasFace;
 
       for (int i = 0; i < HolisticConstants.kinematicStateDim; i++) {
+        if (!sameRef && i < 6) continue;
         if (_isKinematicChannelValid(
           i,
-          hasLeft: hasLeft && _prevHasLeft,
-          hasRight: hasRight && _prevHasRight,
-          hasFace: hasFace && _prevHasFace,
-          hasPose: hasPose,
+          hasLeft: validLeft,
+          hasRight: validRight,
+          hasFace: validFace,
+          hasPose: validPose,
         )) {
           velocity[i] = ((kinematic[i] - prevK[i]) / dt).clamp(-15.0, 15.0);
         }
       }
 
+      // HandLandmark Z is local to the wrist, so its origin cannot encode
+      // reach. Use relative depth for the two wrist velocity channels only.
+      final continuous = rawDt > 0 && rawDt <= 0.35 &&
+          _prevFrontCamera == frame.isFrontCamera;
+      velocity[2] = continuous && validLeft && leftDepth != null
+          ? (leftDepth.changeFrom(_prevLeftDepth) / math.max(1 / 60, rawDt))
+              .clamp(-15.0, 15.0)
+          : 0.0;
+      velocity[5] = continuous && validRight && rightDepth != null
+          ? (rightDepth.changeFrom(_prevRightDepth) / math.max(1 / 60, rawDt))
+              .clamp(-15.0, 15.0)
+          : 0.0;
       if (_prevVelocity != null) {
         final prevV = _prevVelocity!;
         for (int i = 0; i < HolisticConstants.kinematicStateDim; i++) {
+          if (!sameRef && i < 6) continue;
           if (_isKinematicChannelValid(
             i,
-            hasLeft: hasLeft && _prevHasLeft,
-            hasRight: hasRight && _prevHasRight,
-            hasFace: hasFace && _prevHasFace,
-            hasPose: hasPose,
+            hasLeft: validLeft,
+            hasRight: validRight,
+            hasFace: validFace,
+            hasPose: validPose,
           )) {
             accel[i] = ((velocity[i] - prevV[i]) / dt).clamp(-40.0, 40.0);
           }
@@ -356,11 +382,16 @@ class HolisticFeatureExtractor {
     out[dynPtr++] = _norm3(velocity[45], velocity[46], velocity[47]);
 
     _prevKinematic = kinematic;
+    _prevLeftDepth = leftDepth;
+    _prevRightDepth = rightDepth;
+    _prevFrontCamera = frame.isFrontCamera;
     _prevVelocity = velocity;
     _prevTimestampMs = frame.timestampMs;
     _prevHasLeft = hasLeft;
     _prevHasRight = hasRight;
     _prevHasFace = hasFace;
+    _prevHasPose = hasPose;
+    _prevRefMode = refMode;
 
     // --- BLOCK F: Explicit Tracking Masks & Visibility (13 dims) ---
     int maskPtr = HolisticConstants.masksOffset;

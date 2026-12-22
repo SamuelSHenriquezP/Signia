@@ -178,6 +178,8 @@ def augment_sequence(
     # on 55% of augmented clips so the TFLite model generalizes natively to close-up mobile cameras.
     simulate_mobile_portrait = rng.random() < 0.55
     simulate_closeup = simulate_mobile_portrait and (rng.random() < 0.50)
+    simulate_shoulders_cropped = simulate_closeup and (rng.random() < 0.45)
+    simulate_hand_only = simulate_closeup and (not simulate_shoulders_cropped) and (rng.random() < 0.25)
     closeup_zoom = float(rng.uniform(1.22, 1.58)) if simulate_closeup else 1.0
     closeup_y_shift = float(rng.uniform(0.06, 0.16)) if simulate_closeup else 0.0
 
@@ -199,7 +201,7 @@ def augment_sequence(
         drop_l = (burst_start_l <= t_idx < burst_start_l + burst_len_l) or (rng.random() < 0.04)
         drop_r = (burst_start_r <= t_idx < burst_start_r + burst_len_r) or (rng.random() < 0.04)
 
-        pose = _apply_closeup(_transform_pts(f.pose))
+        pose = None if simulate_hand_only else _apply_closeup(_transform_pts(f.pose))
         if simulate_mobile_portrait and pose is not None and len(pose) >= 25:
             # Hide hips (visibility -> 0.0) to match torso-up smartphone framing
             pose[23, 3] = 0.0
@@ -210,6 +212,9 @@ def augment_sequence(
                     pose[13, 3] = float(rng.uniform(0.05, 0.25))
                 if pose[14, 1] > 0.92:
                     pose[14, 3] = float(rng.uniform(0.05, 0.25))
+                if simulate_shoulders_cropped:
+                    pose[11, 3] = float(rng.uniform(0.10, 0.36))
+                    pose[12, 3] = float(rng.uniform(0.10, 0.36))
         face = None if rng.random() < 0.05 else _apply_closeup(_transform_pts(f.face))
         lh = None if drop_l else _apply_closeup(_transform_pts(f.left_hand, extra_drift=drift, local_jitter=0.002))
         rh = None if drop_r else _apply_closeup(_transform_pts(f.right_hand, extra_drift=drift, local_jitter=0.002))

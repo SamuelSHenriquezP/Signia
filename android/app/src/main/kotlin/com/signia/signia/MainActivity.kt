@@ -18,6 +18,7 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : FlutterActivity() {
     companion object {
@@ -34,6 +35,7 @@ class MainActivity : FlutterActivity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val mlExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val isPredicting = AtomicBoolean(false)
 
     private lateinit var ttsHandler: NativeTtsHandler
     private lateinit var sttHandler: NativeSttHandler
@@ -207,6 +209,10 @@ class MainActivity : FlutterActivity() {
                             result.error("INVALID_INPUT", "Missing inputBytes/input", null)
                             return@setMethodCallHandler
                         }
+                        if (!isPredicting.compareAndSet(false, true)) {
+                            result.error("TFLITE_BUSY", "Inference already in progress", null)
+                            return@setMethodCallHandler
+                        }
                         mlExecutor.execute {
                             try {
                                 val res = if (inputBytes != null) {
@@ -219,6 +225,8 @@ class MainActivity : FlutterActivity() {
                                 mainHandler.post {
                                     result.error("TFLITE_INFER_ERROR", e.message ?: e.toString(), null)
                                 }
+                            } finally {
+                                isPredicting.set(false)
                             }
                         }
                     }

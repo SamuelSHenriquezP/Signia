@@ -125,6 +125,13 @@ class HolisticOverlayPainter extends CustomPainter {
         ..color = const Color(0x88FFD166)
         ..strokeWidth = 1.4
         ..strokeCap = StrokeCap.round;
+      if (f.faceOval.length == 36) {
+        final contour = Path()..addPolygon(f.faceOval.map(project).toList(), true);
+        canvas.drawPath(contour, Paint()
+          ..style = PaintingStyle.stroke
+          ..color = const Color(0x99FFD166)
+          ..strokeWidth = 1.3);
+      }
       for (final edge in _faceConnections) {
         if (edge[0] < f.face.length && edge[1] < f.face.length) {
           canvas.drawLine(
