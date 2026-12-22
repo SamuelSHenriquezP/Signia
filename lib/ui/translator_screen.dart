@@ -125,6 +125,7 @@ class _TranslatorScreenState extends State<TranslatorScreen>
   bool _hideCurrentSuggestions = false;
 
   String _lastRecognizedWord = '';
+  int _lastAcceptedWordMs = -100000;
   String _committedPrefixText = '';
   final List<String> _phraseWords = [];
   List<String> _lastClauseGlosses = const [];
@@ -524,7 +525,15 @@ class _TranslatorScreenState extends State<TranslatorScreen>
   }
 
   void _onSignRecognized(String word) {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    // Hard anti-repeat guard: never duplicate the exact same sign within 2.8s
+    if (_lastRecognizedWord.isNotEmpty &&
+        word.trim().toLowerCase() == _lastRecognizedWord.trim().toLowerCase() &&
+        nowMs - _lastAcceptedWordMs < 2800) {
+      return;
+    }
     _lastRecognizedWord = word;
+    _lastAcceptedWordMs = nowMs;
     _phraseWords.add(word);
     _lastClauseGlosses = List<String>.unmodifiable(_phraseWords);
     _syncPhraseController();
@@ -1008,9 +1017,12 @@ class _TranslatorScreenState extends State<TranslatorScreen>
     final hasSuggestions = !_hideCurrentSuggestions &&
         (_snapshot?.suggestions.isNotEmpty ?? false);
     final isReplyingInLsc = _voiceReplyClip != null;
-    final liveAvatarPose = (!isReplyingInLsc && _latestFrame != null)
-        ? AvatarPose3D.fromHolisticFrame(_latestFrame!)
-        : null;
+    // In live mode, ALWAYS stay in mirror/idle posture (never loop "Hola" when camera has no pose yet!)
+    final liveAvatarPose = isReplyingInLsc
+        ? null
+        : (_latestFrame != null
+            ? AvatarPose3D.fromHolisticFrame(_latestFrame!)
+            : AvatarPose3D.neutral());
 
     final String statusLabel;
     final Color statusColor;

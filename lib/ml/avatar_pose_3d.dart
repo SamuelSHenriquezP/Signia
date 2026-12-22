@@ -108,14 +108,39 @@ class AvatarPose3D {
     // Match official LSC reference clip scaling: Pose Z uses ~0.42 depth gain
     Landmark3D iso(Landmark3D p) => Landmark3D(p.x * aspect, p.y, p.z * 0.42);
 
-    final lSh = iso(frame.pose[11]);
-    final rSh = iso(frame.pose[12]);
-    final mid = (lSh + rSh) * 0.5;
-    final dx = lSh.x - rSh.x;
-    final dy = lSh.y - rSh.y;
-    final sw = math.max(math.sqrt(dx * dx + dy * dy), 0.05);
-    // Ensure +X is always anatomical left even on mirrored front selfie cameras
-    final xFlip = dx < 0 ? -1.0 : 1.0;
+    final rawLSh = frame.pose[11];
+    final rawRSh = frame.pose[12];
+    final lSh = iso(rawLSh);
+    final rSh = iso(rawRSh);
+    final shouldersOk = rawLSh.visibility > 0.40 &&
+        rawRSh.visibility > 0.40 &&
+        rawLSh.y > 0.04 &&
+        rawLSh.y < 0.98 &&
+        rawRSh.y > 0.04 &&
+        rawRSh.y < 0.98;
+
+    Landmark3D mid;
+    double sw;
+    double xFlip;
+    if (shouldersOk) {
+      mid = (lSh + rSh) * 0.5;
+      final dx = lSh.x - rSh.x;
+      final dy = lSh.y - rSh.y;
+      sw = math.max(math.sqrt(dx * dx + dy * dy), 0.05);
+      xFlip = dx < 0 ? -1.0 : 1.0;
+    } else {
+      // Close-up fallback from head/ears/eyes so the 3D avatar still follows your hands accurately
+      final nose = iso(frame.pose[0]);
+      final lEar = iso(frame.pose[7]);
+      final rEar = iso(frame.pose[8]);
+      final earDx = lEar.x - rEar.x;
+      final earDist = math.sqrt(
+        earDx * earDx + math.pow(lEar.y - rEar.y, 2),
+      );
+      sw = math.max(earDist * 3.05, 0.24 * aspect).clamp(0.10, 1.20);
+      mid = Landmark3D(nose.x, nose.y + sw * 0.56, nose.z + sw * 0.12);
+      xFlip = earDx < 0 ? -1.0 : 1.0;
+    }
 
     Landmark3D norm(Landmark3D p) {
       final v = (iso(p) - mid) / sw;

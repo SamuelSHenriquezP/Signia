@@ -96,12 +96,14 @@ void main() {
       );
       expect(dup.emittedLabel, isNull);
 
-      // Brief neutral dip (t = 1500 ms)
-      engine.update(neutralProbs, timestampMs: 1500, hasActiveHands: true);
+      // Genuine neutral dip (4 frames at t = 1500..1650 ms)
+      for (int k = 0; k < 4; k++) {
+        engine.update(neutralProbs, timestampMs: 1500 + k * 50, hasActiveHands: true);
+      }
 
-      // Consecutive repetition of 'Gracias' after cooldown (t = 1800..1850 ms)
-      final r1 = engine.update(graciasProbs, timestampMs: 1800, hasActiveHands: true);
-      final r2 = engine.update(graciasProbs, timestampMs: 1850, hasActiveHands: true);
+      // Consecutive repetition of 'Gracias' after cooldown (t = 2200..2250 ms)
+      final r1 = engine.update(graciasProbs, timestampMs: 2200, hasActiveHands: true);
+      final r2 = engine.update(graciasProbs, timestampMs: 2250, hasActiveHands: true);
       final emittedLabels = [r1.emittedLabel, r2.emittedLabel]
           .whereType<String>()
           .toList();

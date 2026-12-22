@@ -62,8 +62,25 @@ class _HumanoidAvatar3DState extends State<HumanoidAvatar3D>
       : AvatarClip3D.proceduralForSign('Hola');
 
   Duration _durationForActiveClip() {
-    final baseMs = _activeClip.durationMs;
-    return Duration(milliseconds: _slowMo ? (baseMs * 1.85).round() : baseMs);
+    // Real LSC signs take ~1.5s..2.2s cleanly; trimmed clips (<1s) must play at
+    // natural human speed plus a calm 650ms pause before repeating (never hyper-speed!).
+    final segCount = math.max(1, _activeClip.segments.length);
+    final minHumanMs = segCount == 1 ? 1550 : segCount * 1150;
+    final naturalMs = math.max(_activeClip.durationMs, minHumanMs);
+    final cycleMs = naturalMs + 650; // includes calm pause at end of sign
+    return Duration(milliseconds: _slowMo ? (cycleMs * 1.65).round() : cycleMs);
+  }
+
+  /// Maps controller progress `0..1` to clip time, holding cleanly at the
+  /// final pose during the trailing 650ms calm pause instead of snapping!
+  double _activeClipTimeMs() {
+    final segCount = math.max(1, _activeClip.segments.length);
+    final minHumanMs = segCount == 1 ? 1550 : segCount * 1150;
+    final naturalMs = math.max(_activeClip.durationMs, minHumanMs);
+    final totalCycleMs = naturalMs + 650.0;
+    final activeFraction = naturalMs / totalCycleMs;
+    final t = (_controller.value / activeFraction).clamp(0.0, 1.0);
+    return t * _activeClip.durationMs;
   }
 
   @override
@@ -124,9 +141,7 @@ class _HumanoidAvatar3DState extends State<HumanoidAvatar3D>
     ch.invokeMethod('setFraming', {'mode': _fullBody ? 'full' : 'upper'});
     ch.invokeMethod('setOrbit', {'yaw': _orbitYaw, 'pitch': _orbitPitch});
     final initialPose = widget.livePose ??
-        _activeClip.sampleAtTimeMs(
-          _controller.value * _activeClip.durationMs,
-        );
+        _activeClip.sampleAtTimeMs(_activeClipTimeMs());
     _pushPoseToVrm(initialPose, force: true);
   }
 
@@ -150,9 +165,7 @@ class _HumanoidAvatar3DState extends State<HumanoidAvatar3D>
 
   void _onAnimationTick() {
     if (!_useAndroidVrm || !_vrmReady || widget.livePose != null) return;
-    final pose = _activeClip.sampleAtTimeMs(
-      _controller.value * _activeClip.durationMs,
-    );
+    final pose = _activeClip.sampleAtTimeMs(_activeClipTimeMs());
     _pushPoseToVrm(pose);
   }
 
@@ -333,9 +346,7 @@ class _HumanoidAvatar3DState extends State<HumanoidAvatar3D>
                         animation: _controller,
                         builder: (context, _) {
                           final pose = widget.livePose ??
-                              activeClip.sampleAtTimeMs(
-                                _controller.value * activeClip.durationMs,
-                              );
+                              activeClip.sampleAtTimeMs(_activeClipTimeMs());
                           return SizedBox.expand(
                             child: CustomPaint(
                               painter: _Humanoid3DPainter(

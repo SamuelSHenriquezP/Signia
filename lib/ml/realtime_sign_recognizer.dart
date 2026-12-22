@@ -267,7 +267,7 @@ class RealtimeSignRecognizer {
           );
           if (sp > peakWindowMotion) peakWindowMotion = sp;
         }
-        final isLowMotion = peakWindowMotion < 0.04 && _practiceTargetLabel == null;
+        final isLowMotion = peakWindowMotion < 0.018 && _practiceTargetLabel == null;
 
         final fullTensor = HolisticFeatureExtractor.resampleSequence(
           activeList,
@@ -329,7 +329,7 @@ class RealtimeSignRecognizer {
         if (isLowMotion && chosenProbs.length > vocabulary.noneIndex) {
           for (int i = 0; i < chosenProbs.length; i++) {
             if (i != vocabulary.noneIndex) {
-              chosenProbs[i] *= 0.80;
+              chosenProbs[i] *= 0.90;
             }
           }
         }
@@ -525,12 +525,10 @@ class RealtimeSignRecognizer {
   }
 
   void _flushWindowAfterEmit() {
-    while (_window.length > 4) {
-      _window.removeFirst();
-    }
-    while (_rawWindow.length > 4) {
-      _rawWindow.removeFirst();
-    }
+    // Clear window completely after emitting so the tail of the exact same
+    // gesture can NEVER re-trigger a rapid duplicate recognition.
+    _window.clear();
+    _rawWindow.clear();
   }
 
   List<Float32List> _trimInactiveLeading(List<Float32List> frames) {

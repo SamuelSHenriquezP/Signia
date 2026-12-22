@@ -128,13 +128,82 @@ class HolisticFeatureExtractor {
     final hasFace = faceIso != null && faceIso.length >= 52;
 
     // 3. Body frame origin (shoulder midpoint) and scale (shoulder width)
-    Landmark3D shoulderMid = Landmark3D.zero;
-    double shoulderWidth = 0.25 * aspect;
+    // Close-up resilience: when the user holds the phone close and shoulders are
+    // offscreen or low-visibility, reconstruct exact anatomical shoulder origin/scale
+    // from visible head/ears/eyes (or hand palm scale) so close-up signs stay 100% in-distribution!
+    Landmark3D shoulderMid = Landmark3D(0.5 * aspect, 0.72, 0.0);
+    double shoulderWidth = 0.34 * aspect;
+    bool shouldersReliable = false;
     if (hasPose) {
       final lSh = poseIso[11];
       final rSh = poseIso[12];
-      shoulderMid = (lSh + rSh) * 0.5;
-      shoulderWidth = math.max(_dist3(lSh, rSh), 0.05);
+      final rawL = frame.pose[11];
+      final rawR = frame.pose[12];
+      shouldersReliable = rawL.visibility > 0.42 &&
+          rawR.visibility > 0.42 &&
+          rawL.x > 0.01 &&
+          rawL.x < 0.99 &&
+          rawR.x > 0.01 &&
+          rawR.x < 0.99 &&
+          rawL.y > 0.05 &&
+          rawL.y < 0.98 &&
+          rawR.y > 0.05 &&
+          rawR.y < 0.98;
+      if (shouldersReliable) {
+        shoulderMid = (lSh + rSh) * 0.5;
+        // Use 2D horizontal+vertical shoulder distance to avoid MediaPipe Pose Z noise
+        final dx = lSh.x - rSh.x;
+        final dy = lSh.y - rSh.y;
+        shoulderWidth = math.max(math.sqrt(dx * dx + dy * dy), 0.06);
+      } else {
+        // Close-up head-anchored anatomical reconstruction (ears / eyes / nose)
+        final rawNose = frame.pose[0];
+        final rawLEar = frame.pose[7];
+        final rawREar = frame.pose[8];
+        final rawLEye = frame.pose[2];
+        final rawREye = frame.pose[5];
+        if (rawNose.visibility > 0.35) {
+          final nose = poseIso[0];
+          double? estSw;
+          if (rawLEar.visibility > 0.35 && rawREar.visibility > 0.35) {
+            final earDist = math.sqrt(
+              math.pow(poseIso[7].x - poseIso[8].x, 2) +
+                  math.pow(poseIso[7].y - poseIso[8].y, 2),
+            );
+            if (earDist > 0.03) estSw = earDist * 3.05;
+          }
+          if (estSw == null &&
+              rawLEye.visibility > 0.35 &&
+              rawREye.visibility > 0.35) {
+            final eyeDist = math.sqrt(
+              math.pow(poseIso[2].x - poseIso[5].x, 2) +
+                  math.pow(poseIso[2].y - poseIso[5].y, 2),
+            );
+            if (eyeDist > 0.02) estSw = eyeDist * 5.2;
+          }
+          final sw = (estSw ?? math.max(_dist3(lSh, rSh), 0.28 * aspect))
+              .clamp(0.10, 1.25);
+          shoulderWidth = sw;
+          shoulderMid = Landmark3D(
+            nose.x,
+            nose.y + sw * 0.56,
+            nose.z + sw * 0.12,
+          );
+        } else {
+          shoulderMid = (lSh + rSh) * 0.5;
+          shoulderWidth = math.max(_dist3(lSh, rSh), 0.08);
+        }
+      }
+    } else if (hasLeft || hasRight) {
+      // Extreme close-up where Pose dropped out completely: anchor from visible hand palm
+      final h = hasRight ? rightHandIso : leftHandIso!;
+      final palmLen = math.max(_dist3(h[0], h[9]), 0.04);
+      shoulderWidth = (palmLen * 2.55).clamp(0.12, 1.20);
+      shoulderMid = Landmark3D(
+        0.5 * aspect,
+        (h[0].y + shoulderWidth * 0.35).clamp(0.35, 1.15),
+        h[0].z + shoulderWidth * 0.25,
+      );
     }
 
     // --- BLOCK A: Pose (39 dims) ---

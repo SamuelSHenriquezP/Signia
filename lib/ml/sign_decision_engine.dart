@@ -57,6 +57,7 @@ class SignDecisionEngine {
   int? _lastEmittedIndex;
   int _lastEmitTimestampMs = -100000;
   bool _sawNeutralDipSinceLastEmit = true;
+  int _neutralDipFrames = 0;
   int? _streakIndex;
   int _streakCount = 0;
 
@@ -64,8 +65,8 @@ class SignDecisionEngine {
     required this.vocabulary,
     this.smoothingWindowK = 2,
     this.emaAlpha = 0.58,
-    this.cooldownMs = 900,
-    this.sameSignRepeatCooldownMs = 2600,
+    this.cooldownMs = 1100,
+    this.sameSignRepeatCooldownMs = 3000,
   });
 
   void setActiveLabels(Set<String>? labels) {
@@ -81,6 +82,7 @@ class SignDecisionEngine {
     _lastEmittedIndex = null;
     _lastEmitTimestampMs = -100000;
     _sawNeutralDipSinceLastEmit = true;
+    _neutralDipFrames = 0;
     _streakIndex = null;
     _streakCount = 0;
   }
@@ -93,6 +95,7 @@ class SignDecisionEngine {
     if (probabilities.isEmpty || !hasActiveHands) {
       _emaProbs = null;
       _sawNeutralDipSinceLastEmit = true;
+      _neutralDipFrames = 4;
       _streakIndex = null;
       _streakCount = 0;
       return const DecisionOutcome(
@@ -139,19 +142,25 @@ class SignDecisionEngine {
     final requiredMargin = vocabulary.minMargin;
 
     if (isNoneBest || best.probability < threshold * 0.85) {
-      _sawNeutralDipSinceLastEmit = true;
+      _neutralDipFrames++;
+      if (_neutralDipFrames >= 4) {
+        _sawNeutralDipSinceLastEmit = true;
+      }
       _streakIndex = null;
       _streakCount = 0;
-    } else if (_streakIndex == best.index) {
-      _streakCount++;
     } else {
-      _streakIndex = best.index;
-      _streakCount = 1;
+      _neutralDipFrames = 0;
+      if (_streakIndex == best.index) {
+        _streakCount++;
+      } else {
+        _streakIndex = best.index;
+        _streakCount = 1;
+      }
     }
 
     final elapsedSinceEmit = timestampMs - _lastEmitTimestampMs;
     final passesStreak =
-        best.probability >= 0.80 || _streakCount >= smoothingWindowK;
+        best.probability >= 0.72 || _streakCount >= smoothingWindowK;
 
     if (!isNoneBest &&
         best.probability >= threshold &&
@@ -167,6 +176,7 @@ class SignDecisionEngine {
         _lastEmittedIndex = best.index;
         _lastEmitTimestampMs = timestampMs;
         _sawNeutralDipSinceLastEmit = false;
+        _neutralDipFrames = 0;
         _emaProbs = null;
         _streakIndex = null;
         _streakCount = 0;

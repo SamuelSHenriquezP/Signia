@@ -102,36 +102,16 @@ class HolisticFrame {
 
   /// Checks whether shoulders, face, and at least one hand are reasonably framed.
   FramingAdvice evaluateFraming() {
-    if (!hasPose) {
+    if (!hasPose && !hasAnyHand) {
       return const FramingAdvice(
         isFramed: false,
-        message: 'Ubícate frente a la cámara mostrando torso y rostro',
-      );
-    }
-    final leftShoulder = pose[11];
-    final rightShoulder = pose[12];
-    final shouldersVisible = leftShoulder.visibility > 0.35 &&
-        rightShoulder.visibility > 0.35 &&
-        leftShoulder.y > 0.08 &&
-        leftShoulder.y < 0.92 &&
-        rightShoulder.y > 0.08 &&
-        rightShoulder.y < 0.92;
-    if (!shouldersVisible) {
-      return const FramingAdvice(
-        isFramed: false,
-        message: 'Aléjate un poco para encuadrar ambos hombros',
-      );
-    }
-    if (!hasFace) {
-      return const FramingAdvice(
-        isFramed: false,
-        message: 'Mantén el rostro visible dentro del encuadre',
+        message: 'Ubícate frente a la cámara',
       );
     }
     if (!hasAnyHand) {
       return const FramingAdvice(
         isFramed: true,
-        message: 'Muestra tus manos para iniciar la traducción',
+        message: null,
       );
     }
     return const FramingAdvice(isFramed: true, message: null);
