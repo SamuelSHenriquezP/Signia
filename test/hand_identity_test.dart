@@ -112,4 +112,44 @@ void main() {
     expect(f1.hasLeftHand, isTrue);
     expect(f1.hasRightHand, isFalse);
   });
+
+  test('identifies crossed hands purely from 3D finger anatomy regardless of camera side', () {
+    // Build realistic 3D curled human hand landmarks (palm facing camera -Z,
+    // fingers curling forward toward palm -Z, matching MediaPipe HandLandmarker).
+    List<Landmark3D> realisticCurledHand(double wx, double wy, {required bool isLeft}) {
+      // Unmirrored camera facing signer:
+      // Left hand palm-to-camera -> thumb/index on -X, pinky on +X (sign = +1)
+      // Right hand palm-to-camera -> thumb/index on +X, pinky on -X (sign = -1)
+      final sign = isLeft ? 1.0 : -1.0;
+      final pts = List<Landmark3D>.filled(21, Landmark3D(wx, wy, 0));
+      const xOff = [-0.06, -0.032, -0.008, 0.016, 0.038];
+      for (int f = 0; f < 5; f++) {
+        final bx = sign * xOff[f];
+        // MCP, PIP, DIP, TIP progressively curling forward toward palm (-Z)
+        pts[1 + f * 4 + 0] = Landmark3D(wx + bx, wy - 0.055, -0.004);
+        pts[1 + f * 4 + 1] = Landmark3D(wx + bx * 1.05, wy - 0.095, -0.018);
+        pts[1 + f * 4 + 2] = Landmark3D(wx + bx * 1.05, wy - 0.115, -0.045);
+        pts[1 + f * 4 + 3] = Landmark3D(wx + bx * 1.02, wy - 0.118, -0.080);
+      }
+      // Thumb opposes toward palm (-Z)
+      pts[4] = Landmark3D(wx + sign * -0.025, wy - 0.075, -0.055);
+      return pts;
+    }
+
+    // Curled RIGHT hand placed on the far LEFT side of the camera (x = 0.85),
+    // wrongly placed in leftHand slot by a location-based detector, with NO pose!
+    final crossedRight = realisticCurledHand(0.85, 0.45, isLeft: false);
+    expect(HandIdentityTracker.fingerChiralityScore(crossedRight, 0.75), greaterThan(0.15));
+    final outRight = HandIdentityTracker().update(frame(0, crossedRight, []));
+    expect(outRight.hasRightHand, isTrue);
+    expect(outRight.hasLeftHand, isFalse);
+
+    // Curled LEFT hand placed on the far RIGHT side of the camera (x = 0.15),
+    // wrongly placed in rightHand slot, with NO pose!
+    final crossedLeft = realisticCurledHand(0.15, 0.45, isLeft: true);
+    expect(HandIdentityTracker.fingerChiralityScore(crossedLeft, 0.75), lessThan(-0.15));
+    final outLeft = HandIdentityTracker().update(frame(0, [], crossedLeft));
+    expect(outLeft.hasLeftHand, isTrue);
+    expect(outLeft.hasRightHand, isFalse);
+  });
 }

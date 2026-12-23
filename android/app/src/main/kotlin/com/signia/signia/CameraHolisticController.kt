@@ -400,19 +400,10 @@ class CameraHolisticController(
         var leftHandList = result?.leftHandLandmarks().orEmpty()
         var rightHandList = result?.rightHandLandmarks().orEmpty()
 
-        // HandLandmarker assumes mirrored selfies. CameraX analysis is unmirrored.
-        // Use pose wrists/elbows, real body midline, handedness confidence, and
-        // palm-scaled deduplication so one hand is never duplicated or misassigned.
-        val bodyCenterX = when {
-            poseList.size > 12 &&
-                poseList[11].visibility().orElse(0f) > 0.40f &&
-                poseList[12].visibility().orElse(0f) > 0.40f ->
-                (poseList[11].x() + poseList[12].x()) * 0.5f
-            faceList.size > 1 -> faceList[1].x()
-            poseList.isNotEmpty() && poseList[0].visibility().orElse(0f) > 0.40f ->
-                poseList[0].x()
-            else -> 0.5f
-        }
+        // Identify left vs right strictly by finger/palm anatomy (HandLandmarker
+        // finger/palm handedness + 3D finger-flexion/thumb chirality), NOT by
+        // screen X location, so a hand crossing to the opposite side keeps its
+        // true anatomical identity.
         val aspect = inputImage.width.toFloat() / inputImage.height.coerceAtLeast(1).toFloat()
         fun dist2(a: NormalizedLandmark, b: NormalizedLandmark): Float {
             val dx = (a.x() - b.x()) * aspect
@@ -422,6 +413,62 @@ class CameraHolisticController(
         fun palmSize(hand: List<NormalizedLandmark>): Float {
             if (hand.size < 18) return 0.08f
             return kotlin.math.sqrt(dist2(hand[0], hand[9])).coerceAtLeast(0.03f)
+        }
+        // 3D anatomical chirality from finger flexion & thumb opposition relative
+        // to palm normal cross(indexMcp-wrist, pinkyMcp-wrist).
+        // Negative => anatomical LEFT hand; Positive => anatomical RIGHT hand,
+        // invariant to camera X/Y position and 3D hand rotation.
+        fun fingerChiralityScore(hand: List<NormalizedLandmark>): Float {
+            if (hand.size < 21) return 0f
+            fun px(i: Int) = hand[i].x() * aspect
+            fun py(i: Int) = hand[i].y()
+            fun pz(i: Int) = hand[i].z() * aspect
+            val ix = px(5) - px(0); val iy = py(5) - py(0); val iz = pz(5) - pz(0)
+            val kx = px(17) - px(0); val ky = py(17) - py(0); val kz = pz(17) - pz(0)
+            var nx = iy * kz - iz * ky
+            var ny = iz * kx - ix * kz
+            var nz = ix * ky - iy * kx
+            val nLen = kotlin.math.sqrt(nx * nx + ny * ny + nz * nz)
+            if (nLen < 1e-5f) return 0f
+            nx /= nLen; ny /= nLen; nz /= nLen
+
+            var score = 0f
+            var weightSum = 0f
+            val fingers = arrayOf(
+                intArrayOf(5, 6, 7, 8),
+                intArrayOf(9, 10, 11, 12),
+                intArrayOf(13, 14, 15, 16),
+                intArrayOf(17, 18, 19, 20)
+            )
+            for (f in fingers) {
+                val u1x = px(f[1]) - px(f[0]); val u1y = py(f[1]) - py(f[0]); val u1z = pz(f[1]) - pz(f[0])
+                val u2x = px(f[2]) - px(f[1]); val u2y = py(f[2]) - py(f[1]); val u2z = pz(f[2]) - pz(f[1])
+                val u3x = px(f[3]) - px(f[2]); val u3y = py(f[3]) - py(f[2]); val u3z = pz(f[3]) - pz(f[2])
+                val l1 = kotlin.math.sqrt(u1x * u1x + u1y * u1y + u1z * u1z)
+                val l2 = kotlin.math.sqrt(u2x * u2x + u2y * u2y + u2z * u2z)
+                val l3 = kotlin.math.sqrt(u3x * u3x + u3y * u3y + u3z * u3z)
+                if (l1 > 1e-5f && l2 > 1e-5f) {
+                    val bx = u2x / l2 - u1x / l1
+                    val by = u2y / l2 - u1y / l1
+                    val bz = u2z / l2 - u1z / l1
+                    score += bx * nx + by * ny + bz * nz
+                    weightSum += 1f
+                }
+                if (l2 > 1e-5f && l3 > 1e-5f) {
+                    val bx = u3x / l3 - u2x / l2
+                    val by = u3y / l3 - u2y / l2
+                    val bz = u3z / l3 - u2z / l2
+                    score += bx * nx + by * ny + bz * nz
+                    weightSum += 1f
+                }
+            }
+            val tx = px(4) - px(5); val ty = py(4) - py(5); val tz = pz(4) - pz(5)
+            val tLen = kotlin.math.sqrt(tx * tx + ty * ty + tz * tz)
+            if (tLen > 1e-5f) {
+                score += 0.8f * ((tx * nx + ty * ny + tz * nz) / tLen)
+                weightSum += 0.8f
+            }
+            return if (weightSum > 0f) score / weightSum else 0f
         }
         fun samePhysicalHand(a: List<NormalizedLandmark>, b: List<NormalizedLandmark>): Boolean {
             if (a.size < 21 || b.size < 21) return false
@@ -440,17 +487,32 @@ class CameraHolisticController(
         if (leftHandList.size >= 21 && rightHandList.size >= 21 &&
             samePhysicalHand(leftHandList, rightHandList)
         ) {
+            val chi = fingerChiralityScore(leftHandList)
             val wrist = leftHandList[0]
-            val dl = poseList.getOrNull(15)?.takeIf { it.visibility().orElse(0f) > 0.40f }
+            val dl = poseList.getOrNull(15)?.takeIf { it.visibility().orElse(0f) > 0.45f }
                 ?.let { dist2(it, wrist) } ?: Float.MAX_VALUE
-            val dr = poseList.getOrNull(16)?.takeIf { it.visibility().orElse(0f) > 0.40f }
+            val dr = poseList.getOrNull(16)?.takeIf { it.visibility().orElse(0f) > 0.45f }
                 ?.let { dist2(it, wrist) } ?: Float.MAX_VALUE
             val keepLeft = when {
+                kotlin.math.abs(chi) >= 0.06f -> chi < 0f
                 dl < dr * 0.8f -> true
-                dr < dl * 0.8f -> false
-                else -> wrist.x() > bodyCenterX
+                else -> false
             }
             if (keepLeft) rightHandList = emptyList() else leftHandList = emptyList()
+        }
+
+        // If HolisticLandmarker placed a lone hand into the wrong slot (e.g. a
+        // crossed hand), immediately correct it when 3D finger chirality is strong.
+        if (leftHandList.size >= 21 && rightHandList.isEmpty()) {
+            if (fingerChiralityScore(leftHandList) > 0.14f) {
+                rightHandList = leftHandList
+                leftHandList = emptyList()
+            }
+        } else if (rightHandList.size >= 21 && leftHandList.isEmpty()) {
+            if (fingerChiralityScore(rightHandList) < -0.14f) {
+                leftHandList = rightHandList
+                rightHandList = emptyList()
+            }
         }
 
         val fb = fallbackHandLandmarker
@@ -458,68 +520,144 @@ class CameraHolisticController(
         fun raised(index: Int) = poseList.getOrNull(index)?.let {
             it.visibility().orElse(1f) > 0.45f && it.y() < 0.78f
         } ?: false
-        // A single signer waving normally only shows one hand. Probe for the
-        // second periodically, but immediately follow a recovered/raised hand.
+        // Run HandLandmarker immediately when recovering missing hands, AND
+        // periodically (every 80ms) even when hands are visible so its finger/palm
+        // neural handedness classifier can verify & correct crossed hands!
         val probeInterval = when {
             poseList.isEmpty() -> 0L
             timestampMs - lastRecoveredHandMs < 200 -> 0L
             leftHandList.isEmpty() && raised(15) -> 0L
             rightHandList.isEmpty() && raised(16) -> 0L
             missingBoth -> 85L
-            else -> 250L
+            else -> 80L
         }
-        if (fb != null && (leftHandList.isEmpty() || rightHandList.isEmpty()) &&
-            timestampMs - lastFallbackMs >= probeInterval) {
+        if (fb != null && timestampMs - lastFallbackMs >= probeInterval) {
             lastFallbackMs = timestampMs
             try {
                 val handRes = fb.detectForVideo(inputImage, timestampMs)
+                // Collect each detected hand with its finger/palm handedness & chirality
+                data class DetHand(
+                    val landmarks: List<NormalizedLandmark>,
+                    val isLeft: Boolean,
+                    val confidence: Float
+                )
+                val detections = mutableListOf<DetHand>()
                 for ((i, hand) in handRes.landmarks().withIndex()) {
                     val wrist = hand.firstOrNull() ?: continue
-                    if (samePhysicalHand(leftHandList, hand) ||
-                        samePhysicalHand(rightHandList, hand)
-                    ) continue
-
-                    fun jointDistance2(index: Int, minVis: Float) = poseList.getOrNull(index)
-                        ?.takeIf { it.visibility().orElse(0f) > minVis }
-                        ?.let { dist2(it, wrist) } ?: Float.MAX_VALUE
-
-                    val palm = palmSize(hand)
-                    val maxWrist = (palm * 1.45f).coerceIn(0.11f, 0.24f)
-                    val maxWrist2 = maxWrist * maxWrist
-                    val dl = jointDistance2(15, 0.40f)
-                    val dr = jointDistance2(16, 0.40f)
-                    val el = jointDistance2(13, 0.45f)
-                    val er = jointDistance2(14, 0.45f)
-
                     val cat = handRes.handedness().getOrNull(i)?.firstOrNull()
                     val label = cat?.categoryName()
                     val score = cat?.score() ?: 0f
+                    // CameraX analysis is unmirrored; MediaPipe HandLandmarker expects
+                    // mirrored selfie input, so "Right" => anatomical Left, "Left" => Right.
                     val labelSaysLeft = when (label) {
                         "Right" -> true
                         "Left" -> false
                         else -> null
                     }
-                    val sideSaysLeft = wrist.x() > bodyCenterX
-
-                    val isLeft = when {
-                        // 1. Direct pose wrist match
-                        dl < maxWrist2 && dl < dr * 0.72f -> true
-                        dr < maxWrist2 && dr < dl * 0.72f -> false
-                        // 2. High-confidence HandLandmarker handedness classifier
-                        labelSaysLeft != null && score >= 0.72f -> labelSaysLeft
-                        // 3. Visible pose elbow proximity (close-up arms)
-                        el < 0.12f && el < er * 0.65f -> true
-                        er < 0.12f && er < el * 0.65f -> false
-                        // 4. Medium-confidence handedness if it agrees with body side
-                        labelSaysLeft != null && score >= 0.58f && labelSaysLeft == sideSaysLeft ->
-                            labelSaysLeft
-                        // 5. Anatomical side relative to real face/shoulder midline
-                        else -> sideSaysLeft
+                    val chi = fingerChiralityScore(hand)
+                    val chiSaysLeft = when {
+                        chi < -0.06f -> true
+                        chi > 0.06f -> false
+                        else -> null
                     }
-                    if (isLeft && leftHandList.isEmpty()) leftHandList = hand
-                    else if (!isLeft && rightHandList.isEmpty()) rightHandList = hand
-                    else continue
-                    lastRecoveredHandMs = timestampMs
+
+                    fun jointDistance2(index: Int, minVis: Float) = poseList.getOrNull(index)
+                        ?.takeIf { it.visibility().orElse(0f) > minVis }
+                        ?.let { dist2(it, wrist) } ?: Float.MAX_VALUE
+                    val dl = jointDistance2(15, 0.45f)
+                    val dr = jointDistance2(16, 0.45f)
+
+                    // STRICTLY FINGER/ANATOMY-FIRST (never screen X position!):
+                    val isLeft: Boolean
+                    val conf: Float
+                    when {
+                        // 1. Both HandLandmarker finger classifier and 3D finger chirality agree
+                        labelSaysLeft != null && chiSaysLeft != null && labelSaysLeft == chiSaysLeft -> {
+                            isLeft = labelSaysLeft
+                            conf = (score + 0.25f).coerceAtMost(1.0f)
+                        }
+                        // 2. High-confidence HandLandmarker finger/palm classifier
+                        labelSaysLeft != null && score >= 0.68f -> {
+                            isLeft = labelSaysLeft
+                            conf = score
+                        }
+                        // 3. Clear 3D finger flexion + thumb chirality
+                        chiSaysLeft != null && kotlin.math.abs(chi) >= 0.09f -> {
+                            isLeft = chiSaysLeft
+                            conf = (0.60f + kotlin.math.abs(chi)).coerceAtMost(0.95f)
+                        }
+                        // 4. Moderate HandLandmarker handedness
+                        labelSaysLeft != null && score >= 0.52f -> {
+                            isLeft = labelSaysLeft
+                            conf = score
+                        }
+                        // 5. Fallback only when hand is completely flat/edge-on: attached pose wrist
+                        dl < dr -> {
+                            isLeft = true
+                            conf = 0.45f
+                        }
+                        else -> {
+                            isLeft = false
+                            conf = 0.45f
+                        }
+                    }
+                    detections.add(DetHand(hand, isLeft, conf))
+                }
+
+                // If two distinct hands got the same label, higher confidence keeps its slot
+                // and the other takes the opposite slot.
+                if (detections.size == 2 && detections[0].isLeft == detections[1].isLeft &&
+                    !samePhysicalHand(detections[0].landmarks, detections[1].landmarks)
+                ) {
+                    if (detections[0].confidence >= detections[1].confidence) {
+                        detections[1] = detections[1].copy(isLeft = !detections[0].isLeft)
+                    } else {
+                        detections[0] = detections[0].copy(isLeft = !detections[1].isLeft)
+                    }
+                }
+
+                for (det in detections) {
+                    val matchesLeft = samePhysicalHand(leftHandList, det.landmarks)
+                    val matchesRight = samePhysicalHand(rightHandList, det.landmarks)
+                    if (matchesLeft) {
+                        // Correct HolisticLandmarker if finger anatomy confidently says RIGHT
+                        if (!det.isLeft && det.confidence >= 0.72f) {
+                            if (rightHandList.isEmpty()) {
+                                rightHandList = det.landmarks
+                                leftHandList = emptyList()
+                            } else if (detections.size == 2 &&
+                                detections.any { it.isLeft && samePhysicalHand(rightHandList, it.landmarks) }
+                            ) {
+                                val tmp = leftHandList
+                                leftHandList = rightHandList
+                                rightHandList = tmp
+                            }
+                        }
+                        continue
+                    }
+                    if (matchesRight) {
+                        // Correct HolisticLandmarker if finger anatomy confidently says LEFT
+                        if (det.isLeft && det.confidence >= 0.72f) {
+                            if (leftHandList.isEmpty()) {
+                                leftHandList = det.landmarks
+                                rightHandList = emptyList()
+                            } else if (detections.size == 2 &&
+                                detections.any { !it.isLeft && samePhysicalHand(leftHandList, it.landmarks) }
+                            ) {
+                                val tmp = leftHandList
+                                leftHandList = rightHandList
+                                rightHandList = tmp
+                            }
+                        }
+                        continue
+                    }
+                    if (det.isLeft && leftHandList.isEmpty()) {
+                        leftHandList = det.landmarks
+                        lastRecoveredHandMs = timestampMs
+                    } else if (!det.isLeft && rightHandList.isEmpty()) {
+                        rightHandList = det.landmarks
+                        lastRecoveredHandMs = timestampMs
+                    }
                 }
             } catch (e: Exception) {
                 if (result == null) throw e
